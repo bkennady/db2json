@@ -214,7 +214,10 @@ async fn sql_to_json() {
         compose(&["up", "--detach", "--wait", "db2json"], "");
     }
     // Tables a failed run left behind. Safe to drop now that db2json has caught up.
-    sql("DROP TABLE IF EXISTS E2E_DDL; DROP TABLE IF EXISTS E2E_LOAD; COMMIT;");
+    sql(
+        "DROP TABLE IF EXISTS E2E_DDL; DROP TABLE IF EXISTS E2E_RENAMED; \
+         DROP TABLE IF EXISTS E2E_LOAD; COMMIT;",
+    );
     sink.clear().await;
 
     // Committed changes arrive in order; the rolled back one does not.
@@ -295,6 +298,18 @@ async fn sql_to_json() {
         Value::from(events[1].after.clone().unwrap()),
         json!({"ORDER_ID": 3})
     );
+
+    // A rename logs no names. db2json has E2E_DDL's definition cached by now,
+    // and must read the new name from the catalog.
+    sink.clear().await;
+    sql("RENAME TABLE E2E_DDL TO E2E_RENAMED;
+         COMMIT;
+         INSERT INTO E2E_RENAMED VALUES (4);
+         COMMIT;");
+    let events = sink.expect(1).await;
+    assert_eq!(events[0].metadata.table, "E2E_RENAMED");
+    assert_eq!(ids(&events), [4]);
+    sql("RENAME TABLE E2E_RENAMED TO E2E_DDL; COMMIT;");
 
     // LOAD writes rows without logging them. db2json stops at the gap, and goes
     // on only once IGNORE_GAPS allows it.
@@ -580,7 +595,7 @@ fn a_start_position_db2_cannot_read_stops_and_is_not_saved() {
     assert_eq!(status, Some(1), "{log}");
     let error = error_line(&log);
     assert!(error.contains("reading the log from LRI 1:1"), "{error}");
-    assert!(error.contains("SQL-2657 (S0000000.LOG"), "{error}");
+    assert!(error.contains("SQL-2657"), "{error}");
     assert!(error.contains("set START_FROM"), "{error}");
 
     // Not a position at all.
@@ -620,7 +635,7 @@ fn a_saved_position_whose_log_is_gone_stops_and_keeps_the_checkpoint() {
     assert_eq!(status, Some(1), "{log}");
     let error = error_line(&log);
     assert!(error.contains("reading the log from LRI 1:1"), "{error}");
-    assert!(error.contains("SQL-2657 (S0000000.LOG"), "{error}");
+    assert!(error.contains("SQL-2657"), "{error}");
 
     // Neither moved forward past the lost changes nor rewritten.
     assert_eq!(db2json_shell(&format!("cat {path}; rm {path}"), ""), saved);

@@ -91,7 +91,7 @@ has that record yet. Test names are `module::test`; `replay::`, `cli::` and `e2e
 | 3.20 | `REORG TABLE` (DOM 35) emits nothing and doesn't break later decoding | I | W [D] | Done: `e2e_cdc::sql_to_json` |
 | 3.21 | Create and drop table (DOM 101 / 4) emit no row events | I | W [D] | Done: CREATE TABLE in every capture; DROP TABLE in `replay::a_dropped_compressed_table_is_skipped_like_any_dropped_table` |
 | 3.22 | Range partition attach/detach (update partition state, 137): stop or handle | I | W [D] | Partial: 137 stops as an `unknown_record` gap (*hand-built*, `parser::an_unknown_dms_function_is_a_gap_in_its_table`); no capture of attach or detach |
-| 3.23 | Rows changed by triggers, RI cascades, MQT refresh, temporal history and SET INTEGRITY (IUD flags) are tagged or filtered by a stated rule | I | W [D] | Missing |
+| 3.23 | Rows changed by triggers, RI cascades, MQT refresh, temporal history and SET INTEGRITY (IUD flags) are tagged or filtered by a stated rule | I | W [D] | Done. Rule: they are ordinary changes in the statement's transaction, emitted untagged. Trigger, history and MQT refresh in `db2-12.1-derived` (`replay::rows_a_trigger_writes_are_ordinary_changes_in_the_statements_transaction`, `replay::system_period_history_rows_are_ordinary_inserts`, `replay::an_mqt_refresh_is_ordinary_deletes_and_inserts`); cascades in `replay` on `db2-12.1-keys`. The DMS flags that tell them apart are in `log-format.md`. SET INTEGRITY not captured |
 | 3.24 | Partial update records carrying only changed bytes: decoder stops if one is met *(unconfirmed that 11.5 writes them)* | U | W | N/A for now: IBM's data manager page (checked 2026-12-15) lists no such record; 163 always carries full before and after images. Revisit if a capture shows an unknown DMS function |
 
 ## 4. Transactions
@@ -122,11 +122,11 @@ has that record yet. Test names are `module::test`; `replay::`, `cli::` and `e2e
 | 5.1 | Stop and restart: no event lost, duplicates only with the same ID | I | D `verifyOffsets` | Done: `e2e_cdc::sql_to_json`, `pipeline::undelivered_events_are_sent_again` |
 | 5.2 | Restart in the middle of an open transaction: the whole transaction arrives after restart | I | D `restartInTheMiddleOfTx` | Done: `pipeline::restart_keeps_a_transaction_that_was_open_at_the_checkpoint`, `e2e_cdc::sql_to_json` |
 | 5.3 | Restart right after a completed transaction: nothing replayed past it | I | D `restartInTheMiddleOfTxAfterCompletedTx` | Done: `pipeline::restart_keeps_a_transaction_that_was_open_at_the_checkpoint` (third run) |
-| 5.4 | Restart in the middle of a primary-key update | I | D `updatePrimaryKeyWithRestartInMiddle` | Missing |
+| 5.4 | Restart in the middle of a primary-key update | I | D `updatePrimaryKeyWithRestartInMiddle` | Done: `replay::restart::a_restart_in_the_middle_of_a_primary_key_update_sends_all_of_it_again` runs the pipeline over `db2-12.1-derived` with a receiver that fails after the first of three key updates |
 | 5.5 | Saved position never passes the first record of the oldest open transaction | U + I | N (delivery rule) | Done: `tx_buffer::resume_point_is_the_oldest_open_transaction` |
 | 5.6 | Crash between delivery and save: event resent with the same ID | I | N (delivery rule) | Done: `pipeline::events_sent_again_after_a_lost_checkpoint_are_identical` |
 | 5.7 | Corrupt or missing saved position gives a clear error | U | N | Done: `checkpoint::refuses_a_corrupt_or_foreign_checkpoint`, `checkpoint::a_checkpoint_from_another_version_is_refused`, `checkpoint::a_checkpoint_with_a_type_2_position_is_refused` |
-| 5.8 | Stop after a time limit / stop position returns only events in range | I | D `shouldOnlyGetRecordsWithinDuration` | Missing |
+| 5.8 | Stop after a time limit / stop position returns only events in range | I | D `shouldOnlyGetRecordsWithinDuration` | N/A: db2json has no stop position or time limit; it reads until stopped |
 | 5.9 | Resume reads from our own saved position, never from DB-side state | I | W DBZ-2591 | Done: positions come only from `checkpoint` |
 | 5.10 | Saved position whose log was pruned: clear error naming the position, no silent jump forward | I | W DBZ-9470/7765 | Done: `e2e_cdc::a_saved_position_whose_log_is_gone_stops_and_keeps_the_checkpoint` |
 | 5.11 | Reported log-retention point is min(saved position, first record of oldest open transaction) | U | W [JR62800] | Partial: `tx_buffer::resume_point_is_the_oldest_open_transaction` |
@@ -140,8 +140,8 @@ has that record yet. Test names are `module::test`; `replay::`, `cli::` and `e2e
 | 6.3 | Filter that matches no table warns at startup | I | D `testEmptySchemaWarningAfterApplyingFilters` | Done: `decode::patterns_that_match_no_table_are_reported`; the startup warning in `main.rs` was checked by hand against the container, with no automated test |
 | 6.4 | Case-sensitive schema and table names (`"testSchema"."tablea"`) | I | D `Db2CaseSensitiveObjectIT.testCaseSensitiveSchemaAndTable` | Done: `replay::quoted_names_keep_their_case` |
 | 6.5 | Table ID (schema + name) is on every event | U | D `SourceInfoTest.tableIdIsPresent` | Done: `replay::metadata_identifies_the_change` |
-| 6.6 | Log records for system/catalog tables are skipped by rule, not by guessing | I | N | Missing |
-| 6.7 | `RENAME TABLE` (122, no names logged): name re-read from the catalog; later events carry the new name | I | W [D] | Missing |
+| 6.6 | Log records for system/catalog tables are skipped by rule, not by guessing | I | N | Done: Db2's filter returns no catalog changes, since catalog tables never have DATA CAPTURE CHANGES; no capture, DDL included, has one (`replay::no_capture_has_a_change_to_a_catalog_table`). The startup check (2.2) leaves out `SYS*` schemas unless `TABLES` names them |
+| 6.7 | `RENAME TABLE` (122, no names logged): name re-read from the catalog; later events carry the new name | I | W [D] | Done: 122 marks the table altered (`replay::a_rename_is_logged_and_marks_the_table_altered`); live, an event after a rename of a cached table carries the new name (`e2e_cdc::sql_to_json`) |
 | 6.8 | Change a table, then DROP it before the reader catches up: clear stop or handled lookup, no panic | I | W DBZ-6485/4013 | Partial: `pipeline::changes_to_a_table_that_no_longer_exists_are_skipped`, `pipeline::a_gap_in_a_table_that_no_longer_exists_does_not_stop_us`; no live test |
 
 ## 7. Schema changes
