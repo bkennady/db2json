@@ -237,6 +237,21 @@ DOM 12 inside a `0x0052` record; the `LD01` record already covers that load.
 `LOAD`'s cursor must not read the table being loaded: that fails with SQL0668N reason 5. Use
 `NONRECOVERABLE` on the test database, or the table space is left backup pending.
 
+**Observed** on Db2 12.1.6 (ad-hoc captures, not committed; see `docs/load-resync.md`):
+
+- `LD01` is alone in its transaction, which commits at once. The `LD02` transaction opens
+  right after it, holds a DOM 12 for the table, stays open for the whole load and commits
+  when the loaded rows become visible.
+- `LOAD REPLACE` adds a DOM 11 (truncate) to the `LD02` transaction, before the DOM 12.
+  Nothing else tells REPLACE from INSERT: the `u32` at body offset 8 counts the objects that
+  follow (1 for a table, 2 with an index).
+- A load that fails at once writes `LD01`, then an `LD02` transaction with no DOM 12, which
+  commits. A load forced off aborts its `LD02` transaction; `LOAD ... TERMINATE` then commits
+  a lone `LD02` with no `LD01` and no DOM 12. `LOAD ... RESTART` is refused with SQL3033N.
+- `SET INTEGRITY ... FOR EXCEPTION` after a load deletes the violating rows with logged
+  DMS 161 records carrying flag `0x40`.
+- Neither record holds a timestamp, a row count or a page range.
+
 ## Rows
 
 A row starts with a 4-byte header: type (1), reserved (1), length (2).

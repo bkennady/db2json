@@ -147,6 +147,9 @@ tables outside `TABLES`, and in transactions that roll back, are ignored.
 | `dictionary` | `REORG ... RESETDICTIONARY` on a `COMPRESS YES` table, twice or more while db2json is behind | each change compressed with a dictionary Db2 no longer keeps |
 | `unknown_record` | a data manager log record db2json has never seen, such as attaching a range partition | whatever that record changed; a warning names its function code. Please report it |
 
+`INGEST` and `IMPORT` log every row, so loading a captured table with either of them instead of
+`LOAD` leaves no gap.
+
 To continue, bring the receiver's copy of the table up to date some other way, then add a rule
 to `IGNORE_GAPS` and restart. With the compose file in
 `docker/`, `IGNORE_GAPS=... docker compose -f docker/docker-compose.yml up -d db2json` applies a rule. A rule is `KIND[:SCHEMA.TABLE][@PART1:PART2]`:
