@@ -127,8 +127,28 @@ cargo test --test e2e_cdc -- --ignored    # end to end, needs Docker
 scripts/check-db2.sh                      # clippy with the `db2` feature
 ```
 
-Connecting to Db2 requires the `db2` feature, which needs IBM's headers and `libdb2.so`. The
-Docker build includes both.
+Connecting to Db2 requires the `db2` feature, which needs IBM's headers and `libdb2.so`. None of
+IBM's files are in this repository. There are three ways to get them:
+
+- **Docker:** `docker/Dockerfile.db2json` builds inside the Db2 Community Edition image, which
+  has both. Nothing else is needed.
+- **Type-checking only:** `scripts/check-db2.sh` runs `scripts/fetch-db2-sdk.sh` on first use,
+  which copies the headers out of the Db2 image into `.db2sdk/` (git-ignored). This is enough
+  for clippy but not for linking.
+- **An existing Db2 install:** point `DB2_HOME` at it (default `/opt/ibm/db2/V12.1`). The build
+  reads `$DB2_HOME/include` and links `$DB2_HOME/lib64/libdb2.so`. `bindgen` also needs
+  libclang.
+
+  ```sh
+  DB2_HOME=/opt/ibm/db2/V12.1 cargo build --release --features db2
+  ```
+
+  To run it, put `$DB2_HOME/lib64` on `LD_LIBRARY_PATH` and set `DB2INSTANCE` to a Db2 instance,
+  because `libdb2` will not connect without one. A client instance (`db2icrt -s client`) is
+  enough.
+
+A built `db2json` image contains Db2 itself. Build it yourself. Do not push it to a public
+registry.
 
 To debug decoding, capture the log and replay it offline. Captures contain table data.
 
@@ -139,3 +159,14 @@ db2json replay ./captures/problem
 
 See [docs/architecture.md](docs/architecture.md) for the design and
 [docs/log-format.md](docs/log-format.md) for the log format.
+
+## Licensing
+
+db2json is MIT licensed (see [LICENSE](LICENSE)). This repository contains no IBM software. The
+Db2 headers and `libdb2.so` that the `db2` feature needs are fetched at build time from your
+own Db2 install or from IBM's Db2 Community Edition image, and IBM's license terms apply to
+them. Running db2json against a database requires a Db2 license that covers that database. The
+Docker setup here uses Community Edition for development and testing.
+
+db2json is not affiliated with or endorsed by IBM. IBM and Db2 are trademarks of International
+Business Machines Corporation.
