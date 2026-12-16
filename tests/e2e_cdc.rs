@@ -9,6 +9,7 @@
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use db2json::event::{ChangeEvent, Operation};
@@ -379,4 +380,253 @@ fn gap_rule(logs: &str) -> Option<String> {
         line.split_once("IGNORE_GAPS=")
             .map(|(_, rule)| rule.trim().to_string())
     })
+}
+
+/// Starts Db2 and builds db2json, once for all the tests below.
+fn stack() {
+    static READY: OnceLock<()> = OnceLock::new();
+    READY.get_or_init(|| {
+        compose(&["build", "db2json"], "");
+        compose(
+            &["up", "--detach", "--wait", "--wait-timeout", "900", "db2"],
+            "",
+        );
+    });
+}
+
+/// Runs a shell command as the instance owner in the Db2 container.
+fn db2_shell(script: &str) -> String {
+    compose(
+        &["exec", "-T", "db2", "su", "-", "db2inst1", "-c", script],
+        "",
+    )
+}
+
+/// Runs a shell command in a one-off db2json container, which sees the
+/// service's state volume.
+fn db2json_shell(script: &str, stdin: &str) -> String {
+    compose(
+        &[
+            "run",
+            "--rm",
+            "--no-deps",
+            "-T",
+            "--entrypoint",
+            "sh",
+            "db2json",
+            "-c",
+            script,
+        ],
+        stdin,
+    )
+}
+
+/// Runs db2json once beside the service, and returns its exit status and log.
+/// `env` is added to the service's environment; the default database is TESTDB.
+fn run_once(env: &[(&str, &str)], args: &[&str]) -> (Option<i32>, String) {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker/docker-compose.yml");
+    let mut command = Command::new("docker");
+    command.args(["compose", "-f"]).arg(file).args([
+        "run",
+        "--rm",
+        "--no-deps",
+        "-T",
+        "-e",
+        "IGNORE_GAPS=",
+    ]);
+    for (key, value) in env {
+        command.arg("-e").arg(format!("{key}={value}"));
+    }
+    let output = command
+        .arg("db2json")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("docker is installed");
+    let log = String::from_utf8_lossy(&output.stderr).into_owned();
+    (output.status.code(), log)
+}
+
+/// The connection string for another database on the test server.
+fn dsn(database: &str) -> String {
+    let password = std::env::var("DB2_PASSWORD").unwrap_or_else(|_| "Password123!".into());
+    format!(
+        "DATABASE={database};HOSTNAME=db2;PORT=50000;PROTOCOL=TCPIP;UID=db2inst1;PWD={password};"
+    )
+}
+
+/// A database left with circular logging, as `CREATE DATABASE` makes it, holding
+/// a table without `DATA CAPTURE CHANGES`. Created on first use, which takes a
+/// few minutes, and kept.
+fn noarch() -> String {
+    static READY: OnceLock<()> = OnceLock::new();
+    READY.get_or_init(|| {
+        stack();
+        db2_shell(
+            "db2 list database directory | grep -q 'Database name *= NOARCH$' \
+             || db2 create database NOARCH",
+        );
+        db2_shell(
+            "db2 connect to NOARCH && \
+             { db2 \"SELECT 1 FROM SYSCAT.TABLES WHERE TABNAME = 'E2E_NOCAPTURE'\" | grep -q '1 record' \
+               || db2 'CREATE TABLE E2E_NOCAPTURE (ID INT)'; }; rc=$?; db2 connect reset; exit $rc",
+        );
+    });
+    dsn("NOARCH")
+}
+
+/// Moves `S0000000.LOG`, the file that LRI 1:1 is in, out of the log and
+/// archive paths until dropped, so that the tests can rely on it being gone.
+struct FirstLogHidden(#[allow(dead_code, reason = "held for its Drop")] MutexGuard<'static, ()>);
+
+const HIDE_FIRST_LOG: &str = "for f in $(find /database/logs/db2inst1/TESTDB \
+     /database/data/db2inst1/NODE0000/SQL00001 -name S0000000.LOG); do mv $f $f.e2e; done";
+const SHOW_FIRST_LOG: &str = "for f in $(find /database/logs/db2inst1/TESTDB \
+     /database/data/db2inst1/NODE0000/SQL00001 -name S0000000.LOG.e2e); do mv $f ${f%.e2e}; done";
+
+impl FirstLogHidden {
+    fn new() -> Self {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        db2_shell(HIDE_FIRST_LOG);
+        Self(guard)
+    }
+}
+
+impl Drop for FirstLogHidden {
+    fn drop(&mut self) {
+        db2_shell(SHOW_FIRST_LOG);
+    }
+}
+
+/// The last error db2json logged.
+fn error_line(log: &str) -> &str {
+    log.lines()
+        .rev()
+        .find(|line| line.contains("ERROR"))
+        .unwrap_or_else(|| panic!("no error in the log:\n{log}"))
+}
+
+#[test]
+#[ignore = "needs Docker; creates a database on first run, which takes minutes"]
+fn a_database_with_circular_logging_is_refused_at_startup() {
+    let dsn = noarch();
+    let env = [
+        ("DB2_DSN", dsn.as_str()),
+        ("CHECKPOINT_PATH", "/tmp/checkpoint.json"),
+        ("TABLES", "DB2INST1.E2E_NOCAPTURE"),
+        ("EXCLUDE_TABLES", "DB2INST1.E2E_NOCAPTURE"),
+    ];
+    let (status, log) = run_once(&env, &[]);
+    assert_eq!(status, Some(1), "{log}");
+    let error = error_line(&log);
+    assert!(error.contains("SQL-2651"), "{error}");
+    assert!(
+        error.contains("circular logging; set LOGARCHMETH1"),
+        "{error}"
+    );
+}
+
+#[test]
+#[ignore = "needs Docker; creates a database on first run, which takes minutes"]
+fn a_table_without_data_capture_stops_startup_unless_excluded() {
+    let dsn = noarch();
+    let base = [
+        ("DB2_DSN", dsn.as_str()),
+        ("CHECKPOINT_PATH", "/tmp/checkpoint.json"),
+    ];
+    let (status, log) = run_once(&base, &[]);
+    assert_eq!(status, Some(1), "{log}");
+    let error = error_line(&log);
+    assert!(error.contains("DATA CAPTURE NONE"), "{error}");
+    assert!(error.contains("DB2INST1.E2E_NOCAPTURE"), "{error}");
+    assert!(
+        !error.contains("SYS"),
+        "Db2's own tables are not listed: {error}"
+    );
+
+    // Excluded, it is no longer in the way: startup gets as far as reading the
+    // log, which circular logging then stops.
+    let excluded = [
+        base[0],
+        base[1],
+        ("EXCLUDE_TABLES", "DB2INST1.E2E_NOCAPTURE"),
+    ];
+    let (status, log) = run_once(&excluded, &[]);
+    assert_eq!(status, Some(1), "{log}");
+    assert!(error_line(&log).contains("SQL-2651"), "{log}");
+}
+
+#[test]
+#[ignore = "needs Docker"]
+fn a_start_position_db2_cannot_read_stops_and_is_not_saved() {
+    stack();
+    let _hidden = FirstLogHidden::new();
+    let path = "/var/lib/db2json/e2e-start-from.json";
+    db2json_shell(&format!("rm -f {path}"), "");
+
+    // Older than any log Db2 still has.
+    let env = [("START_FROM", "1:1"), ("CHECKPOINT_PATH", path)];
+    let (status, log) = run_once(&env, &[]);
+    assert_eq!(status, Some(1), "{log}");
+    let error = error_line(&log);
+    assert!(error.contains("reading the log from LRI 1:1"), "{error}");
+    assert!(error.contains("SQL-2657 (S0000000.LOG"), "{error}");
+    assert!(error.contains("set START_FROM"), "{error}");
+
+    // Not a position at all.
+    let env = [("START_FROM", "0:0"), ("CHECKPOINT_PATH", path)];
+    let (status, log) = run_once(&env, &[]);
+    assert_eq!(status, Some(1), "{log}");
+    let error = error_line(&log);
+    assert!(error.contains("SQL-2650 (piStartLRI"), "{error}");
+    assert!(
+        error.contains("does not accept the start position"),
+        "{error}"
+    );
+
+    // Either would have been read again on every restart.
+    assert_eq!(
+        db2json_shell(&format!("test -e {path} && echo saved || echo none"), "").trim(),
+        "none"
+    );
+}
+
+#[test]
+#[ignore = "needs Docker"]
+fn a_saved_position_whose_log_is_gone_stops_and_keeps_the_checkpoint() {
+    stack();
+    let _hidden = FirstLogHidden::new();
+    let path = "/var/lib/db2json/e2e-pruned.json";
+    let saved = json!({
+        "version": 1,
+        "database": "TESTDB",
+        "restart_lri": {"type": 1, "part1": 1, "part2": 1},
+        "committed_lri": null,
+    })
+    .to_string();
+    db2json_shell(&format!("cat > {path}"), &saved);
+
+    let (status, log) = run_once(&[("CHECKPOINT_PATH", path)], &[]);
+    assert_eq!(status, Some(1), "{log}");
+    let error = error_line(&log);
+    assert!(error.contains("reading the log from LRI 1:1"), "{error}");
+    assert!(error.contains("SQL-2657 (S0000000.LOG"), "{error}");
+
+    // Neither moved forward past the lost changes nor rewritten.
+    assert_eq!(db2json_shell(&format!("cat {path}; rm {path}"), ""), saved);
+}
+
+#[test]
+#[ignore = "needs Docker"]
+fn reading_the_log_ends_with_a_clean_disconnect() {
+    stack();
+    let env = [
+        ("START_FROM", "current"),
+        ("CHECKPOINT_PATH", "/tmp/checkpoint.json"),
+    ];
+    let (status, log) = run_once(&env, &["capture", "/tmp/capture"]);
+    assert_eq!(status, Some(0), "{log}");
+    assert!(log.contains("captured"), "{log}");
+    assert!(!log.contains("WARN"), "{log}");
 }

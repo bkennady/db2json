@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .clang_arg(format!("-I{}", include.display()))
         .allowlist_function("db2ReadLog")
         .allowlist_function(
-            "SQL(AllocHandle|FreeHandle|SetEnvAttr|DriverConnect|Disconnect|ExecDirect|NumResultCols|Fetch|GetData|GetDiagRec)",
+            "SQL(AllocHandle|FreeHandle|SetEnvAttr|DriverConnect|Disconnect|EndTran|ExecDirect|NumResultCols|Fetch|GetData|GetDiagRec)",
         )
         .allowlist_type("db2ReadLog(Struct|InfoStruct|FilterData)")
         .allowlist_type("db2LRI")
@@ -37,7 +37,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .allowlist_var("DB2READLOG_.*")
         .allowlist_var("SQLU_RLOG_.*")
         .allowlist_var("db2Version.*")
-        .allowlist_var("SQL_(HANDLE_(ENV|DBC|STMT)|NTS|SUCCESS|SUCCESS_WITH_INFO|NO_DATA|NULL_DATA|C_CHAR|DRIVER_NOPROMPT)")
+        .allowlist_var("SQL_(HANDLE_(ENV|DBC|STMT)|NTS|SUCCESS|SUCCESS_WITH_INFO|NO_DATA|NULL_DATA|C_CHAR|DRIVER_NOPROMPT|ROLLBACK)")
         .derive_default(true)
         .generate()?;
 
