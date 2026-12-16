@@ -15,7 +15,48 @@ With the filter on, each record follows a 56-byte `db2ReadLogFilterData`:
 | 0 | 24 | Type 1 LRI: type, part1 (LFS), part2 (LSN) |
 | 24 | 24 | Type 2 LRI: type, log stream, LSO |
 | 48 | 4 | Record length in the log |
-| 52 | 4 | sqlcode; anything but zero means a compressed row could not be expanded |
+| 52 | 4 | sqlcode; anything but zero means Db2 could not prepare the record |
+
+**Observed** on Db2 12.1.6 and 11.5.9 (every fixture, checked by
+`replay::captures_have_one_log_stream_and_increasing_positions`): the type 2 LRI has type 2
+and log stream 0 on every record, and type 1 LRIs strictly increase. The log stream field
+of the log manager header (offset 38) holds unrelated values on non-compensation records
+(256, 8224, 52428 …), as IBM says it is "not set" there. db2json takes a record's log
+stream from the type 2 LRI, never from the header.
+
+**pureScale (documentation only, never captured).** IBM says `db2ReadLog` merges every
+member's log stream and returns records "in the order in which they took effect", and that
+LSNs repeat across streams. It does not say whether TIDs are unique across members, or
+whether type 1 LRIs keep increasing through the merge. db2json assumes neither: it keys
+transactions by (log stream, TID), and `topology::LogOrder` stops if a type 1 LRI fails to
+increase. It also assumes that all of a transaction's records, compensations included,
+are in its member's stream, including those written while another member runs crash
+recovery for it: if recovery wrote them to the recovering member's stream, they would land
+under a different (log stream, TID) key. A capture from a cluster is needed to confirm any
+of this.
+
+pureScale is detected with `SELECT COUNT(*) FROM SYSIBMADM.DB2_CF`, which counts cluster
+caching facilities. **Observed** to return 0, not an error, on Db2 12.1.6 and 11.5.9
+single-member instances.
+
+**Observed** on Db2 12.1.6 (`tests/fixtures/db2-12.1-dropped`): when a `COMPRESS YES` table is
+dropped before its changes are read, its compressed row changes come back with sqlcode -204
+(SQL0204N, object not found), because the dictionary went with the table. The records' log
+manager header has flag `0x0400`, and the DMS header (function, table) is intact. Changes to a
+table without row compression come back normally, with sqlcode 0, even after it is dropped.
+Either way the table is gone, so db2json skips its changes with a warning, as for any table
+that no longer exists.
+
+**Observed** on Db2 12.1.6 (`tests/fixtures/db2-12.1-dictionary`): run `REORG ...
+RESETDICTIONARY` twice on a `COMPRESS YES` table. A DMS insert compressed with the first
+dictionary then comes back with sqlcode -204, and `db2ReadLog` itself succeeds. Changes
+compressed with the second dictionary (the historical one) and the current one expand
+normally, and so do changes made after the first REORG to rows that existed before it,
+because REORG recompressed those rows. In the failing record the 56-byte prefix, the log
+manager header and the DMS header (function, table, RID) are intact. The row image is still
+compressed: its first byte is `0x81`, and the length at its offset 2 (`0x32`) is longer than
+the 34 bytes that follow. Nothing after the DMS header can be read, so db2json reports a
+`dictionary` gap for the table and moves on by the record length in the header.
 
 ## Log manager header
 
@@ -59,7 +100,9 @@ Component 1 is DMS, for row changes. Component 4 is DOM, for whole objects.
 | 124 | Alter table attributes | | |
 
 DOM functions used are 4 (drop), 11 (truncate), 12 (not logged initially), 35 (reorg) and
-101 (create). 167 and 168 are implemented from the documentation only: no workload tried
+101 (create). **Observed:** `ALTER TABLE ... ACTIVATE NOT LOGGED INITIALLY` writes DOM 12 for
+the table, with the table at body offset 6 like the other DOM records, and then nothing for
+the rows changed in that transaction. 167 and 168 are implemented from the documentation only: no workload tried
 so far made Db2 12.1 write them.
 
 **Observed:** in function 124, the 8 bytes at offset 6 say which attributes changed and the
@@ -67,6 +110,27 @@ so far made Db2 12.1 write them.
 
 **Observed:** the length field at offset 8 is the *compressed* length when row compression
 is on, although the row that follows is already expanded. Use the length in the row itself.
+
+## Changes that are not logged
+
+Db2 can change a table without logging the rows. db2json reports each of these as a gap
+(`gaps.rs`). **Observed** on Db2 12.1.6 (`tests/fixtures/db2-12.1-gaps`) and 11.5.9
+(`tests/fixtures/db2-11.5-gaps`), with the same records in the same order, all with the filter on:
+
+| What | Record | Where the table is |
+|---|---|---|
+| `LOAD` | Type `0x004A`, body starts `LD01`. A second `0x004A` starting `LD02` follows in a later transaction. No row records for the loaded rows | Body offset 4 |
+| `ACTIVATE NOT LOGGED INITIALLY` | DOM function 12 in a normal (`0x4E`) record | Body offset 6 |
+| `CREATE TABLE ... NOT LOGGED INITIALLY` | Type `0x0052`, component 1, function 128; bit `0x20` of body byte 22 is set. Rows inserted in the creating transaction are not logged, and nothing else says so | Body offset 2 |
+| `DATA CAPTURE NONE` | DMS function 124, bit 0 cleared (see above) | Body offset 2 |
+
+The `0x0052` record of every `CREATE TABLE` seen so far is the same apart from the table ID,
+two bytes at offsets 6–7 that change with each table, and byte 22: `0x21` for the tables created
+`NOT LOGGED INITIALLY`, `0x01` for those created without it (two of each, on both versions). A `LOAD` also writes a
+DOM 12 inside a `0x0052` record; the `LD01` record already covers that load.
+
+`LOAD`'s cursor must not read the table being loaded: that fails with SQL0668N reason 5. Use
+`NONRECOVERABLE` on the test database, or the table space is left backup pending.
 
 ## Rows
 
