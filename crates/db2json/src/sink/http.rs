@@ -214,13 +214,41 @@ mod tests {
 
     #[tokio::test]
     async fn does_not_retry_a_rejection() {
-        let (url, server) = serve(&[400]).await;
+        for status in [&[400], &[401], &[404]] {
+            let (url, server) = serve(status).await;
+            let (_tx, rx) = watch::channel(None);
+            assert!(matches!(
+                sink(url, 0, rx).send_batch(&[]).await,
+                Err(SinkError::Failed(_))
+            ));
+            assert_eq!(server.await.unwrap(), 1, "{status:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn server_errors_and_request_timeouts_are_retried() {
+        let (url, server) = serve(&[500, 408, 502, 200]).await;
         let (_tx, rx) = watch::channel(None);
-        assert!(matches!(
-            sink(url, 0, rx).send_batch(&[]).await,
-            Err(SinkError::Failed(_))
-        ));
-        assert_eq!(server.await.unwrap(), 1);
+        sink(url, 0, rx).send_batch(&[]).await.unwrap();
+        assert_eq!(server.await.unwrap(), 4);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_receiver_is_retried_then_given_up() {
+        // Bind and release a port, so that nothing listens on it.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        drop(listener);
+        let (_tx, rx) = watch::channel(None);
+        let Err(SinkError::Failed(error)) = sink(url, 2, rx).send_batch(&[]).await else {
+            panic!("not a failure")
+        };
+        assert!(
+            format!("{error:#}").contains("gave up after 2 attempts"),
+            "{error:#}"
+        );
     }
 
     #[tokio::test]

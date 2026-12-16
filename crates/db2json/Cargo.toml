@@ -39,3 +39,7 @@ path = "../../tests/replay.rs"
 [[test]]
 name = "e2e_cdc"
 path = "../../tests/e2e_cdc.rs"
+
+[[test]]
+name = "cli"
+path = "../../tests/cli.rs"

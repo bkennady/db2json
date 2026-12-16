@@ -1,0 +1,73 @@
+{
+  "database": "TESTDB",
+  "tables": [
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 4
+      },
+      "schema": "DB2INST1",
+      "name": "ORDERS",
+      "columns": [
+        {
+          "name": "ORDER_ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "STATUS",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "AMOUNT",
+          "type": {
+            "decimal": {
+              "precision": 10,
+              "scale": 2
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 33
+      },
+      "schema": "DB2INST1",
+      "name": "R_CMP",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "A",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "B",
+          "type": {
+            "char": {
+              "len": 40,
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    }
+  ]
+}

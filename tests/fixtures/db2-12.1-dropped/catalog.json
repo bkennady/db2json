@@ -1,0 +1,20 @@
+{
+  "database": "TESTDB",
+  "tables": [
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 29
+      },
+      "schema": "DB2INST1",
+      "name": "D_KEPT",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        }
+      ]
+    }
+  ]
+}

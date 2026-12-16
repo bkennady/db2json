@@ -1,0 +1,65 @@
+{
+  "database": "TESTDB",
+  "tables": [
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 27
+      },
+      "schema": "DB2INST1",
+      "name": "G_NLI",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 28
+      },
+      "schema": "DB2INST1",
+      "name": "G_LOAD",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 29
+      },
+      "schema": "DB2INST1",
+      "name": "G_OTHER",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 30
+      },
+      "schema": "DB2INST1",
+      "name": "G_NEW",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        }
+      ]
+    }
+  ]
+}

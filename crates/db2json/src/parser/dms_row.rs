@@ -557,6 +557,18 @@ mod tests {
     }
 
     #[test]
+    fn decfloat_keeps_the_sign_of_zero_and_infinity() {
+        // Zero with exponent 0 is 0x2238..., the same with the sign bit set is -0.
+        assert_eq!(decfloat(0x2238_0000_0000_0000, 64), "0");
+        assert_eq!(decfloat(0xA238_0000_0000_0000, 64), "-0");
+        assert_eq!(decfloat(0xF800_0000_0000_0000, 64), "-Infinity");
+        assert_eq!(
+            decfloat(0xF800_0000_0000_0000_0000_0000_0000_0000, 128),
+            "-Infinity"
+        );
+    }
+
+    #[test]
     fn scientific_notation_follows_the_standard() {
         assert_eq!(scientific("", "123", 0), "123");
         assert_eq!(scientific("-", "123", -5), "-0.00123");

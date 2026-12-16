@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
+use crate::gaps::GapKind;
 use crate::lri::Lri;
-use crate::parser::{Body, Image, LogRecord, Rid, RowChange, TableId, Tid, Undo};
+use crate::parser::{Body, Image, LogRecord, LogStream, Rid, RowChange, TableId, Tid, Undo};
 use crate::spill::Spill;
 
 #[derive(Debug, Clone)]
@@ -55,6 +56,9 @@ pub enum Op {
     },
     Truncate,
     TableAltered,
+    /// Changes to the table are missing from the log. Kept with the transaction,
+    /// so that one that rolls back reports nothing.
+    Gap(GapKind),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +66,15 @@ pub struct Entry {
     pub lri: Lri,
     pub table: TableId,
     pub op: Op,
+}
+
+/// Identifies a transaction. A transaction runs on one member, so all its
+/// records, compensations included, are assumed to be in that member's stream.
+/// Not yet confirmed on a pureScale cluster: see `docs/log-format.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct TxKey {
+    stream: LogStream,
+    tid: Tid,
 }
 
 #[derive(Debug)]
@@ -77,6 +90,7 @@ struct OpenTransaction {
 /// A transaction that has committed, ready to decode.
 #[derive(Debug)]
 pub struct Transaction {
+    pub stream: LogStream,
     pub tid: Tid,
     pub commit_lri: Lri,
     /// Seconds since 1970-01-01 UTC.
@@ -86,7 +100,7 @@ pub struct Transaction {
 }
 
 pub struct TxBuffer {
-    open: HashMap<Tid, OpenTransaction>,
+    open: HashMap<TxKey, OpenTransaction>,
     spill: SpillConfig,
 }
 
@@ -101,10 +115,17 @@ impl TxBuffer {
     /// Feeds in one log record. Returns a transaction if the record commits one
     /// that has changes.
     pub fn apply(&mut self, record: LogRecord<'_>) -> anyhow::Result<Option<Transaction>> {
-        let LogRecord { lri, tid, body } = record;
+        let LogRecord {
+            lri,
+            stream,
+            tid,
+            body,
+        } = record;
+        let key = TxKey { stream, tid };
         match body {
             Body::Commit { time } => {
-                return Ok(self.open.remove(&tid).map(|tx| Transaction {
+                return Ok(self.open.remove(&key).map(|tx| Transaction {
+                    stream,
                     tid,
                     commit_lri: lri,
                     commit_time: time,
@@ -113,14 +134,14 @@ impl TxBuffer {
                 }));
             }
             Body::Abort => {
-                if let Some(tx) = self.open.remove(&tid) {
-                    tracing::debug!(%tid, first = %tx.first_lri, "rolled back");
+                if let Some(tx) = self.open.remove(&key) {
+                    tracing::debug!(%stream, %tid, first = %tx.first_lri, "rolled back");
                 }
             }
             Body::Rows { table, changes } => {
                 for change in changes {
                     self.push(
-                        tid,
+                        key,
                         Entry {
                             lri,
                             table,
@@ -131,11 +152,11 @@ impl TxBuffer {
             }
             Body::Undo { table, undone } => {
                 for undo in undone {
-                    self.undo(tid, table, undo, lri)?;
+                    self.undo(key, table, undo, lri)?;
                 }
             }
             Body::Truncate(table) => self.push(
-                tid,
+                key,
                 Entry {
                     lri,
                     table,
@@ -144,7 +165,7 @@ impl TxBuffer {
             )?,
             Body::TableAltered(table) => {
                 self.push(
-                    tid,
+                    key,
                     Entry {
                         lri,
                         table,
@@ -152,19 +173,14 @@ impl TxBuffer {
                     },
                 )?;
             }
-            Body::NotLogged(table) => tracing::warn!(
-                %tid,
-                tablespace = table.tablespace,
-                object = table.object,
-                "NOT LOGGED INITIALLY was activated: changes to this table are missing from the \
-                 log until the transaction ends, and will not be captured"
-            ),
-            Body::CaptureDisabled(table) => tracing::warn!(
-                %tid,
-                tablespace = table.tablespace,
-                object = table.object,
-                "DATA CAPTURE was turned off: later changes to this table will not be captured"
-            ),
+            Body::Gap { table, kind } => self.push(
+                key,
+                Entry {
+                    lri,
+                    table,
+                    op: Op::Gap(kind),
+                },
+            )?,
             Body::Ignored => {}
         }
         Ok(None)
@@ -175,8 +191,8 @@ impl TxBuffer {
         self.open.values().map(|tx| tx.first_lri).min()
     }
 
-    fn push(&mut self, tid: Tid, entry: Entry) -> anyhow::Result<()> {
-        let tx = self.open.entry(tid).or_insert_with(|| OpenTransaction {
+    fn push(&mut self, key: TxKey, entry: Entry) -> anyhow::Result<()> {
+        let tx = self.open.entry(key).or_insert_with(|| OpenTransaction {
             first_lri: entry.lri,
             entries: Vec::new(),
             memory: 0,
@@ -192,9 +208,10 @@ impl TxBuffer {
 
     /// Cancels the change a compensation record undoes. Db2 undoes changes
     /// newest first, so the match is the latest one for that row.
-    fn undo(&mut self, tid: Tid, table: TableId, undo: Undo, lri: Lri) -> anyhow::Result<()> {
-        let Some(tx) = self.open.get_mut(&tid) else {
-            tracing::debug!(%tid, %lri, "undo for a transaction that began before our start");
+    fn undo(&mut self, key: TxKey, table: TableId, undo: Undo, lri: Lri) -> anyhow::Result<()> {
+        let TxKey { stream, tid } = key;
+        let Some(tx) = self.open.get_mut(&key) else {
+            tracing::debug!(%stream, %tid, %lri, "undo for a transaction that began before our start");
             return Ok(());
         };
         let matches = |e: &Entry| {
@@ -208,7 +225,8 @@ impl TxBuffer {
                         | Op::Delete { .. }
                         | Op::Update { .. }
                         | Op::Truncate
-                        | Op::TableAltered,
+                        | Op::TableAltered
+                        | Op::Gap(_),
                         Undo::Insert(_) | Undo::Delete(_) | Undo::Update(_),
                     ) => false,
                 }
@@ -219,7 +237,7 @@ impl TxBuffer {
                 return Ok(());
             }
             if !tx.unspill()? {
-                tracing::debug!(%tid, %lri, "undo for a change we did not see");
+                tracing::debug!(%stream, %tid, %lri, "undo for a change we did not see");
                 return Ok(());
             }
         }
@@ -286,7 +304,7 @@ impl Entry {
                 Op::Insert { new, .. } => bytes(new),
                 Op::Delete { old, .. } => bytes(old),
                 Op::Update { old, new, .. } => bytes(old) + bytes(new),
-                Op::Truncate | Op::TableAltered => 0,
+                Op::Truncate | Op::TableAltered | Op::Gap(_) => 0,
             }
     }
 }
@@ -327,7 +345,7 @@ impl From<Image<'_>> for OwnedImage {
 mod tests {
     use super::*;
     use crate::parser::records;
-    use crate::parser::testing::{dms, record, row};
+    use crate::parser::testing::{dms, record, record_on, row};
 
     const COMMIT: &[u8] = &[1, 0, 0, 0, 0, 0, 0, 0];
 
@@ -358,6 +376,53 @@ mod tests {
                 other => panic!("unexpected {other:?}"),
             })
             .collect()
+    }
+
+    fn insert_on(stream: u16, tid: u8, lsn: u64, slot: u8, id: i32) -> Vec<u8> {
+        let mut rest = vec![0, 0];
+        rest.extend(row(id));
+        record_on(stream, 0x4E, tid, lsn, &dms(162, slot, &rest))
+    }
+
+    #[test]
+    fn same_tid_on_two_streams_are_separate_transactions() {
+        let mut buffer = TxBuffer::new(SpillConfig::default());
+        let out = run(
+            &mut buffer,
+            &[
+                insert_on(0, 1, 10, 1, 100),
+                insert_on(1, 1, 11, 1, 200),
+                // Undoes stream 1's insert into slot 1, not stream 0's.
+                record_on(1, 0x43, 1, 12, &dms(110, 1, &[])),
+                insert_on(1, 1, 13, 2, 201),
+                record_on(0, 0x84, 1, 14, COMMIT),
+                record_on(1, 0x84, 1, 15, COMMIT),
+            ],
+        );
+        let streams: Vec<_> = out.iter().map(|tx| tx.stream).collect();
+        assert_eq!(streams, [LogStream(0), LogStream(1)]);
+        assert_eq!(
+            out.into_iter().map(ids).collect::<Vec<_>>(),
+            [vec![100], vec![201]]
+        );
+    }
+
+    #[test]
+    fn commit_on_one_stream_leaves_the_other_open() {
+        let mut buffer = TxBuffer::new(SpillConfig::default());
+        let out = run(
+            &mut buffer,
+            &[
+                insert_on(0, 1, 10, 1, 100),
+                insert_on(1, 1, 11, 1, 200),
+                record_on(1, 0x84, 1, 12, COMMIT),
+                // An abort on stream 1 must not touch stream 0's transaction.
+                insert_on(1, 1, 13, 2, 201),
+                record_on(1, 0x41, 1, 14, &[]),
+            ],
+        );
+        assert_eq!(out.into_iter().map(ids).collect::<Vec<_>>(), [vec![200]]);
+        assert_eq!(buffer.oldest_open(), Some(Lri::new(1, 10)));
     }
 
     #[test]
@@ -427,6 +492,115 @@ mod tests {
             &[insert(1, 10, 1, 7), record(0x8A, 1, 11, COMMIT)],
         );
         assert_eq!(out.into_iter().map(ids).collect::<Vec<_>>(), [vec![7]]);
+    }
+
+    #[test]
+    fn every_kind_of_commit_releases_the_transaction() {
+        // Normal, MPP subordinate, MPP coordinator and heuristic commit.
+        for kind in 0x84..=0x87 {
+            let mut buffer = TxBuffer::new(SpillConfig::default());
+            let out = run(
+                &mut buffer,
+                &[insert(1, 10, 1, 7), record(kind, 1, 11, COMMIT)],
+            );
+            assert_eq!(
+                out.into_iter().map(ids).collect::<Vec<_>>(),
+                [vec![7]],
+                "{kind:#06x}"
+            );
+            assert_eq!(buffer.oldest_open(), None);
+        }
+    }
+
+    #[test]
+    fn heuristic_abort_discards_everything() {
+        let mut buffer = TxBuffer::new(SpillConfig::default());
+        let log = [insert(1, 10, 1, 100), record(0x49, 1, 11, &[0, 0])];
+        assert!(run(&mut buffer, &log).is_empty());
+        assert_eq!(buffer.oldest_open(), None);
+    }
+
+    #[test]
+    fn a_prepared_transaction_waits_for_its_commit() {
+        // 0x7C is the XA prepare record. It ends nothing.
+        let mut buffer = TxBuffer::new(SpillConfig::default());
+        let log = [insert(1, 10, 1, 7), record(0x7C, 1, 11, &[0; 8])];
+        assert!(run(&mut buffer, &log).is_empty());
+        assert_eq!(buffer.oldest_open(), Some(Lri::new(1, 10)));
+        let out = run(&mut buffer, &[record(0x84, 1, 12, COMMIT)]);
+        assert_eq!(out.into_iter().map(ids).collect::<Vec<_>>(), [vec![7]]);
+    }
+
+    #[test]
+    fn a_pending_list_after_a_commit_does_not_emit_twice() {
+        let mut buffer = TxBuffer::new(SpillConfig::default());
+        let out = run(
+            &mut buffer,
+            &[
+                insert(1, 10, 1, 7),
+                record(0x84, 1, 11, COMMIT),
+                record(0x8A, 1, 12, COMMIT),
+            ],
+        );
+        assert_eq!(out.into_iter().map(ids).collect::<Vec<_>>(), [vec![7]]);
+    }
+
+    #[test]
+    fn records_we_do_not_use_change_nothing() {
+        // Types the parser does not know, among them transaction manager
+        // bookkeeping such as XA prepare (0x7C) and global pending list (0x51).
+        let mut buffer = TxBuffer::new(SpillConfig::default());
+        let mut log = vec![insert(1, 10, 1, 7)];
+        for (i, kind) in [0x0042, 0x0051, 0x007C, 0x0089, 0x00FF, 0x1234]
+            .into_iter()
+            .enumerate()
+        {
+            log.push(record(kind, 1, 11 + i as u64, &[0; 16]));
+        }
+        log.push(record(0x84, 1, 30, COMMIT));
+        let out = run(&mut buffer, &log);
+        assert_eq!(out.into_iter().map(ids).collect::<Vec<_>>(), [vec![7]]);
+    }
+
+    #[test]
+    fn a_gap_in_a_transaction_that_rolls_back_is_forgotten() {
+        let mut buffer = TxBuffer::new(SpillConfig::default());
+        let gap = |tid, lsn| {
+            // DOM function 12, NOT LOGGED INITIALLY, as captured.
+            let body = [4, 12, 4, 0, 27, 0, 4, 0, 27, 0, 0, 0];
+            record(0x4E, tid, lsn, &body)
+        };
+        let log = [gap(1, 10), record(0x41, 1, 11, &[0, 0]), gap(2, 12)];
+        assert!(run(&mut buffer, &log).is_empty());
+        let out = run(&mut buffer, &[record(0x84, 2, 13, COMMIT)]);
+        let ops: Vec<_> = out
+            .into_iter()
+            .flat_map(Transaction::into_ops)
+            .map(|op| op.unwrap().op)
+            .collect();
+        assert_eq!(ops, [Op::Gap(GapKind::NotLogged)]);
+    }
+
+    #[test]
+    fn a_gap_survives_being_spilled_to_disk() {
+        let config = SpillConfig {
+            threshold: 400,
+            dir: std::env::temp_dir(),
+        };
+        let mut buffer = TxBuffer::new(config);
+        let mut log: Vec<_> = (0..20)
+            .map(|i| insert(1, 10 + i, i as u8, i as i32))
+            .collect();
+        // LOAD start, as captured: LD01 and the table.
+        log.push(record(0x4A, 1, 40, b"LD01\x02\x00\x04\x00"));
+        log.extend((20..40).map(|i| insert(1, 30 + i, i as u8, i as i32)));
+        log.push(record(0x84, 1, 100, COMMIT));
+        let tx = run(&mut buffer, &log).remove(0);
+        assert!(tx.spill.is_some());
+        let ops: Vec<_> = tx.into_ops().map(|op| op.unwrap().op).collect();
+        assert_eq!(ops.len(), 41);
+        assert_eq!(ops[20], Op::Gap(GapKind::Load));
+        assert!(ops.iter().filter(|op| matches!(op, Op::Gap(_))).count() == 1);
     }
 
     #[test]

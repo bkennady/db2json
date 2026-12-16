@@ -10,6 +10,7 @@ use anyhow::{Context, anyhow, ensure};
 use serde::{Deserialize, Deserializer};
 
 use crate::decode::{OnDecodeError, TableFilter};
+use crate::gaps::IgnoredGaps;
 use crate::lri::Lri;
 use crate::pipeline;
 use crate::sink::HttpConfig;
@@ -30,6 +31,10 @@ pub struct Settings {
     /// Only emit these tables: SCHEMA.TABLE or SCHEMA.*, comma separated
     #[arg(long, global = true, env = "TABLES", value_delimiter = ',')]
     pub tables: Option<Vec<String>>,
+    /// Never emit these tables, even if TABLES includes them: SCHEMA.TABLE or
+    /// SCHEMA.*, comma separated
+    #[arg(long, global = true, env = "EXCLUDE_TABLES", value_delimiter = ',')]
+    pub exclude_tables: Option<Vec<String>>,
     /// Pause between reads once the log is exhausted
     #[arg(long, global = true, env = "POLL_INTERVAL_MS")]
     pub poll_interval_ms: Option<u64>,
@@ -39,6 +44,11 @@ pub struct Settings {
     /// What to do with a row that cannot be decoded
     #[arg(long, global = true, env = "ON_DECODE_ERROR", value_enum)]
     pub on_decode_error: Option<OnDecodeError>,
+    /// Changes missing from the log to carry on past instead of stopping, comma
+    /// separated: KIND[:SCHEMA.TABLE][@PART1:PART2], where KIND is load,
+    /// not_logged, capture_disabled, dictionary or unknown_record
+    #[arg(long, global = true, env = "IGNORE_GAPS", value_delimiter = ',')]
+    pub ignore_gaps: Option<Vec<String>>,
     #[arg(long, global = true, env = "CHECKPOINT_PATH")]
     pub checkpoint_path: Option<PathBuf>,
     #[arg(long, global = true, env = "SINK_MODE", value_enum)]
@@ -67,6 +77,17 @@ pub struct Settings {
     pub spill_threshold_bytes: Option<usize>,
     #[arg(long, global = true, env = "SPILL_DIR")]
     pub spill_dir: Option<PathBuf>,
+    /// Read a pureScale database. Experimental: db2json has never been run
+    /// against a cluster
+    #[arg(
+        long,
+        global = true,
+        env = "ALLOW_PURESCALE",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub allow_purescale: Option<bool>,
 }
 
 macro_rules! first_set {
@@ -93,10 +114,10 @@ impl Settings {
     /// Fills gaps in `self` from `other`.
     pub fn or(self, other: Self) -> Self {
         first_set!(self, other;
-            dsn, start_from, tables, poll_interval_ms, log_buffer_bytes, on_decode_error,
-            checkpoint_path, sink_mode, sink_http_url, sink_http_authorization,
+            dsn, start_from, tables, exclude_tables, poll_interval_ms, log_buffer_bytes, on_decode_error,
+            ignore_gaps, checkpoint_path, sink_mode, sink_http_url, sink_http_authorization,
             sink_http_timeout_ms, sink_http_max_attempts, batch_size, spill_threshold_bytes,
-            spill_dir,
+            spill_dir, allow_purescale,
         )
     }
 
@@ -116,6 +137,13 @@ impl Settings {
 
     pub fn table_filter(&self) -> anyhow::Result<TableFilter> {
         TableFilter::parse(self.tables.as_deref().unwrap_or_default())
+            .context("TABLES")?
+            .excluding(self.exclude_tables.as_deref().unwrap_or_default())
+            .context("EXCLUDE_TABLES")
+    }
+
+    pub fn ignore_gaps(&self) -> anyhow::Result<IgnoredGaps> {
+        IgnoredGaps::parse(self.ignore_gaps.as_deref().unwrap_or_default())
     }
 
     pub fn checkpoint_path(&self) -> PathBuf {
@@ -241,6 +269,140 @@ mod tests {
         assert_eq!(merged.batch_size, Some(1));
         assert_eq!(merged.start_from, Some(StartFrom::Lri(Lri::new(7, 8))));
         assert!(merged.sink().is_err(), "http without a URL");
+    }
+
+    #[test]
+    fn ignore_gaps_comes_from_a_flag_or_the_file() {
+        use crate::gaps::{DataGap, GapKind};
+
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            settings: Settings,
+        }
+        let gap = |kind, table: &str| DataGap {
+            kind,
+            schema: "APP".into(),
+            table: table.into(),
+            lri: Lri::new(1, 2),
+        };
+        let flag = <Cli as clap::Parser>::try_parse_from([
+            "db2json",
+            "--ignore-gaps",
+            "load,not_logged:APP.STAGING",
+        ])
+        .unwrap()
+        .settings;
+        let file: Settings = toml::from_str(r#"ignore_gaps = ["capture_disabled"]"#).unwrap();
+
+        // The flag wins over the file, as for every setting.
+        let rules = flag.clone().or(file.clone()).ignore_gaps().unwrap();
+        assert!(rules.check(gap(GapKind::Load, "ORDERS")).is_ok());
+        assert!(rules.check(gap(GapKind::NotLogged, "STAGING")).is_ok());
+        assert!(rules.check(gap(GapKind::NotLogged, "ORDERS")).is_err());
+        assert!(
+            rules
+                .check(gap(GapKind::CaptureDisabled, "ORDERS"))
+                .is_err()
+        );
+
+        let rules = Settings::default().or(file).ignore_gaps().unwrap();
+        assert!(rules.check(gap(GapKind::CaptureDisabled, "ORDERS")).is_ok());
+
+        // Unset means stop at every gap.
+        let rules = Settings::default().ignore_gaps().unwrap();
+        assert!(rules.check(gap(GapKind::Load, "ORDERS")).is_err());
+
+        let bad: Settings = toml::from_str(r#"ignore_gaps = ["loads"]"#).unwrap();
+        let error = bad.ignore_gaps().unwrap_err();
+        assert!(format!("{error:#}").contains("\"loads\""), "{error:#}");
+    }
+
+    #[test]
+    fn allow_purescale_comes_from_a_flag_the_environment_or_the_file() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            settings: Settings,
+        }
+        let parse = |args: &[&str]| {
+            <Cli as clap::Parser>::try_parse_from(args)
+                .unwrap()
+                .settings
+                .allow_purescale
+        };
+        assert_eq!(parse(&["db2json"]), None);
+        assert_eq!(parse(&["db2json", "--allow-purescale"]), Some(true));
+        assert_eq!(parse(&["db2json", "--allow-purescale=false"]), Some(false));
+        // The environment goes through the same parser as the flag's value.
+        let env = clap::builder::BoolishValueParser::new();
+        let cmd = clap::Command::new("t");
+        for (text, value) in [("true", true), ("1", true), ("false", false)] {
+            let parsed = clap::builder::TypedValueParser::parse_ref(
+                &env,
+                &cmd,
+                None,
+                std::ffi::OsStr::new(text),
+            )
+            .unwrap();
+            assert_eq!(parsed, value, "{text}");
+        }
+        let file: Settings = toml::from_str("allow_purescale = true").unwrap();
+        assert_eq!(file.allow_purescale, Some(true));
+    }
+
+    #[test]
+    fn without_a_start_position_reading_starts_at_the_current_end_of_the_log() {
+        assert_eq!(Settings::default().start_from, None);
+        assert_eq!(StartFrom::default(), StartFrom::Current);
+        assert_eq!("current".parse::<StartFrom>().unwrap(), StartFrom::Current);
+        assert_eq!(
+            "activation".parse::<StartFrom>().unwrap(),
+            StartFrom::Activation
+        );
+        assert_eq!(
+            "0:0".parse::<StartFrom>().unwrap(),
+            StartFrom::Lri(Lri::new(0, 0))
+        );
+        // Anything else is refused rather than read as "current".
+        for bad in ["", "now", "5730", "a:b"] {
+            assert!(bad.parse::<StartFrom>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn exclude_tables_comes_from_a_flag_or_the_file() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            settings: Settings,
+        }
+        let flag = <Cli as clap::Parser>::try_parse_from([
+            "db2json",
+            "--exclude-tables",
+            "APP.AUDIT,APP.LOG",
+        ])
+        .unwrap()
+        .settings;
+        let tables = [("APP", "ORDERS"), ("APP", "AUDIT"), ("APP", "LOG")];
+        let accepted = |settings: &Settings| {
+            let filter = settings.table_filter().unwrap();
+            tables
+                .iter()
+                .filter(|t| filter.report([**t]).accepts_any)
+                .map(|(_, t)| *t)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(accepted(&flag), ["ORDERS"]);
+        let file: Settings =
+            toml::from_str("tables = [\"APP.*\"]\nexclude_tables = [\"APP.LOG\"]").unwrap();
+        assert_eq!(accepted(&file), ["ORDERS", "AUDIT"]);
+        // The flag replaces the file's list rather than adding to it.
+        assert_eq!(accepted(&flag.or(file)), ["ORDERS"]);
+
+        let bad: Settings = toml::from_str("exclude_tables = [\"AUDIT\"]").unwrap();
+        let error = format!("{:#}", bad.table_filter().unwrap_err());
+        assert!(error.starts_with("EXCLUDE_TABLES"), "{error}");
     }
 
     #[test]

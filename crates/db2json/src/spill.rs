@@ -9,6 +9,7 @@ use std::path::Path;
 
 use anyhow::Context;
 
+use crate::gaps::GapKind;
 use crate::lri::Lri;
 use crate::parser::{Rid, TableId};
 use crate::tx_buffer::{Entry, Op, OwnedImage};
@@ -105,6 +106,16 @@ fn write_entry(out: &mut impl Write, entry: &Entry) -> io::Result<()> {
         }
         Op::Truncate => out.write_all(&[3]),
         Op::TableAltered => out.write_all(&[4]),
+        Op::Gap(kind) => out.write_all(&[
+            5,
+            match kind {
+                GapKind::Load => 0,
+                GapKind::NotLogged => 1,
+                GapKind::CaptureDisabled => 2,
+                GapKind::Dictionary => 3,
+                GapKind::UnknownRecord => 4,
+            },
+        ]),
     }
 }
 
@@ -163,6 +174,17 @@ fn read_entry(input: &mut impl Read) -> io::Result<Entry> {
         },
         3 => Op::Truncate,
         4 => Op::TableAltered,
+        5 => {
+            let [kind] = array(input)?;
+            Op::Gap(match kind {
+                0 => GapKind::Load,
+                1 => GapKind::NotLogged,
+                2 => GapKind::CaptureDisabled,
+                3 => GapKind::Dictionary,
+                4 => GapKind::UnknownRecord,
+                other => return Err(bad_tag(other)),
+            })
+        }
         other => return Err(bad_tag(other)),
     };
     Ok(Entry { lri, table, op })
@@ -216,6 +238,11 @@ mod tests {
             },
             Op::Truncate,
             Op::TableAltered,
+            Op::Gap(GapKind::Load),
+            Op::Gap(GapKind::NotLogged),
+            Op::Gap(GapKind::CaptureDisabled),
+            Op::Gap(GapKind::Dictionary),
+            Op::Gap(GapKind::UnknownRecord),
         ];
         let table = TableId {
             tablespace: 2,
@@ -237,5 +264,24 @@ mod tests {
         spill.append(&entries[3..]).unwrap();
         let all: Vec<_> = spill.into_entries().map(Result::unwrap).collect();
         assert_eq!(all, [&entries[..2], &entries[3..]].concat());
+    }
+
+    #[test]
+    fn an_unknown_gap_in_the_file_is_an_error() {
+        let entry = Entry {
+            lri: Lri::new(1, 2),
+            table: TableId {
+                tablespace: 2,
+                object: 4,
+            },
+            op: Op::Gap(GapKind::Load),
+        };
+        let mut spill = Spill::new(&std::env::temp_dir()).unwrap();
+        spill.append(&[entry]).unwrap();
+        // The gap's kind is the last byte: LRI (16), table (4), tag (1), kind.
+        spill.file.seek(SeekFrom::Start(21)).unwrap();
+        spill.file.write_all(&[9]).unwrap();
+        let error = spill.pop().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
     }
 }
