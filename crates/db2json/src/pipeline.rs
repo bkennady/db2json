@@ -111,6 +111,12 @@ fn read_log<S: LogSource>(
 
     while !stop.load(Ordering::Relaxed) {
         let read = source.read(next, &mut buf)?;
+        // Read again from the same place, this would loop forever without a sign.
+        anyhow::ensure!(
+            !buf.is_empty() || read.at_end || read.next != next,
+            "db2ReadLog returned nothing from LRI {next} without reaching the end of the log; \
+             if LOG_BUFFER_BYTES is set, raise it"
+        );
         for record in parser::records(&buf) {
             let record = record.with_context(|| format!("parsing the log after LRI {next}"))?;
             order.check(&record)?;
@@ -795,6 +801,157 @@ mod tests {
         }
         let saved = CheckpointStore::new(&path, "DB").load().unwrap().unwrap();
         assert_eq!(saved.committed, Some(Lri::new(1, 16)));
+    }
+
+    /// One read: the records it returns, and what it says about the log.
+    type ScriptedRead = (Vec<(Lri, Vec<u8>)>, Read);
+
+    /// Gives the reads it was set up with, in order, then reports the end of the
+    /// log and asks to stop. Remembers where each read started.
+    struct ScriptedLog {
+        reads: std::collections::VecDeque<ScriptedRead>,
+        starts: Vec<Lri>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Catalog for ScriptedLog {
+        fn load(&mut self, id: TableId) -> anyhow::Result<Option<TableSchema>> {
+            let mut log = FakeLog {
+                records: vec![],
+                stop: self.stop.clone(),
+                loads: 0,
+                dropped: false,
+            };
+            log.load(id)
+        }
+    }
+
+    impl LogSource for ScriptedLog {
+        fn read(&mut self, from: Lri, buf: &mut Vec<u8>) -> anyhow::Result<Read> {
+            self.starts.push(from);
+            buf.clear();
+            let Some((records, read)) = self.reads.pop_front() else {
+                self.stop.store(true, Ordering::Relaxed);
+                return Ok(Read {
+                    next: from,
+                    at_end: true,
+                });
+            };
+            for (_, bytes) in records {
+                buf.extend(bytes);
+            }
+            Ok(read)
+        }
+    }
+
+    /// What the reader sent, simplified to compare.
+    #[derive(Debug, PartialEq)]
+    enum Sent {
+        Events(Vec<i64>),
+        Committed(Position),
+        Idle(Position),
+    }
+
+    /// Runs the reader over `reads` from LRI 1:0, and returns what it sent and
+    /// where each read started.
+    fn run_script(reads: Vec<ScriptedRead>) -> (anyhow::Result<()>, Vec<Sent>, Vec<Lri>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut source = ScriptedLog {
+            reads: reads.into(),
+            starts: vec![],
+            stop: stop.clone(),
+        };
+        let (tx, mut rx) = mpsc::channel(1000);
+        let start = Position {
+            restart: Lri::new(1, 0),
+            committed: None,
+        };
+        let result = read_log(&mut source, decoder(), start, &options(10), &stop, tx);
+        let mut sent = vec![];
+        while let Ok(message) = rx.try_recv() {
+            sent.push(match message {
+                Message::Events(events) => Sent::Events(ids(&events)),
+                Message::Committed(position) => Sent::Committed(position),
+                Message::Idle(position) => Sent::Idle(position),
+            });
+        }
+        (result, sent, source.starts)
+    }
+
+    fn read(next: u64, at_end: bool) -> Read {
+        Read {
+            next: Lri::new(1, next),
+            at_end,
+        }
+    }
+
+    #[test]
+    fn reading_resumes_where_db2_says_not_after_the_last_record() {
+        // Db2 filtered out records after the commit, so its next position is
+        // well past the last record it returned.
+        let (result, sent, starts) = run_script(vec![
+            (vec![insert(1, 10, 1), commit(1, 11)], read(50, false)),
+            (vec![insert(2, 60, 2), commit(2, 61)], read(70, true)),
+        ]);
+        result.unwrap();
+        assert_eq!(starts, [Lri::new(1, 0), Lri::new(1, 50), Lri::new(1, 70)]);
+        assert_eq!(sent.len(), 6, "{sent:?}");
+        assert_eq!(
+            sent.last(),
+            Some(&Sent::Idle(Position {
+                restart: Lri::new(1, 70),
+                committed: Some(Lri::new(1, 61)),
+            }))
+        );
+    }
+
+    #[test]
+    fn reaching_the_end_of_the_log_leaves_open_transactions_open() {
+        let (result, sent, starts) = run_script(vec![
+            (vec![insert(1, 10, 1)], read(11, true)),
+            (vec![], read(11, true)),
+            (vec![insert(1, 12, 2), commit(1, 13)], read(14, false)),
+        ]);
+        result.unwrap();
+        assert_eq!(
+            starts[..3],
+            [Lri::new(1, 0), Lri::new(1, 11), Lri::new(1, 11)]
+        );
+        // While caught up, the restart point stays on the open transaction's
+        // first change, and nothing is emitted for it.
+        let waiting = || {
+            Sent::Idle(Position {
+                restart: Lri::new(1, 10),
+                committed: None,
+            })
+        };
+        assert_eq!(
+            sent,
+            [
+                waiting(),
+                waiting(),
+                Sent::Events(vec![1, 2]),
+                Sent::Committed(Position {
+                    restart: Lri::new(1, 13),
+                    committed: Some(Lri::new(1, 13)),
+                }),
+                Sent::Idle(Position {
+                    restart: Lri::new(1, 14),
+                    committed: Some(Lri::new(1, 13)),
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_read_that_returns_nothing_and_does_not_move_is_an_error() {
+        let (result, sent, _) = run_script(vec![
+            (vec![insert(1, 10, 1), commit(1, 11)], read(12, false)),
+            (vec![], read(12, false)),
+        ]);
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("returned nothing from LRI 1:12"), "{error}");
+        assert_eq!(sent.len(), 2, "the first transaction is still sent");
     }
 
     #[test]

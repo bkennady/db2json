@@ -81,6 +81,17 @@ the CLI's default autocommit, `SQLDisconnect` after `db2ReadLog` succeeded on 12
 a commit or rollback first. db2json rolls back anyway, as IBM asks, and warns if either call
 fails (`e2e_cdc::reading_the_log_ends_with_a_clean_disconnect`).
 
+**Observed** on Db2 12.1.6 (`e2e_cdc::records_whose_log_file_is_only_in_the_archive_are_read`):
+`db2ReadLog` reads a record whose log file has left the active log path and is only in the
+`LOGARCHMETH1` disk archive. Nothing else has to restore it first. A file stays in the log
+path while the buffer pool holds pages changed in it, even with no transaction open, and an
+inactive file is removed only at a later log switch. The test runs `FLUSH BUFFERPOOLS ALL`
+and `ARCHIVE LOG` until the file is gone.
+
+**Observed** on Db2 12.1.6: a 400,000-character `CLOB ... LOGGED NOT COMPACT` insert was
+logged as records of at most 32,840 bytes (type `0x52`). The same records came back with a
+64 KiB and a 1 MiB buffer. `LOG_BUFFER_BYTES` has a 64 KiB minimum.
+
 ## Log manager header
 
 | Offset | Size | |
