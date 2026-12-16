@@ -806,6 +806,50 @@ fn captures_have_one_log_stream_and_increasing_positions() {
 }
 
 #[test]
+fn the_prefix_length_is_the_logged_size_and_the_header_length_the_expanded_one() {
+    // Prefix offset 48 is the record's length in the log, compressed if the row
+    // is. The header's length at prefix + 0 covers the expanded record handed to
+    // us, and is the one to step by.
+    let word = |log: &[u8], at: usize| u32::from_le_bytes(log[at..at + 4].try_into().unwrap());
+    let log = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/db2-12.1/log.bin"),
+    )
+    .unwrap();
+    let (mut at, mut shorter) = (0, 0);
+    while at < log.len() {
+        let (logged, expanded) = (word(&log, at + 48), word(&log, at + 56));
+        assert!(logged <= expanded, "record at byte {at}");
+        shorter += usize::from(logged < expanded);
+        at += 56 + expanded as usize;
+    }
+    assert_eq!(at, log.len());
+    assert_eq!(shorter, 3, "compressed row changes in the capture");
+}
+
+#[test]
+fn every_captured_data_manager_record_is_one_we_know() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    for dir in std::fs::read_dir(&root).unwrap() {
+        let dir = dir.unwrap().path();
+        let log = std::fs::read(dir.join("log.bin")).unwrap();
+        for record in db2json::parser::records(&log) {
+            let body = record.unwrap().body;
+            assert!(
+                !matches!(
+                    body,
+                    db2json::parser::Body::Gap {
+                        kind: GapKind::UnknownRecord,
+                        ..
+                    }
+                ),
+                "{}",
+                dir.display()
+            );
+        }
+    }
+}
+
+#[test]
 fn single_member_events_have_no_log_stream() {
     let events = events("F_TYPES");
     assert!(!events.is_empty());

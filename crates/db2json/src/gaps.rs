@@ -29,14 +29,18 @@ pub enum GapKind {
     /// with is gone, typically after `REORG ... RESETDICTIONARY` ran twice while
     /// db2json was behind. Every such change is its own gap.
     Dictionary,
+    /// A data manager record db2json has never seen, so cannot apply. It may
+    /// change rows in ways the events would not show.
+    UnknownRecord,
 }
 
 impl GapKind {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Load,
         Self::NotLogged,
         Self::CaptureDisabled,
         Self::Dictionary,
+        Self::UnknownRecord,
     ];
 
     /// The name used in `IGNORE_GAPS`.
@@ -46,6 +50,7 @@ impl GapKind {
             Self::NotLogged => "not_logged",
             Self::CaptureDisabled => "capture_disabled",
             Self::Dictionary => "dictionary",
+            Self::UnknownRecord => "unknown_record",
         }
     }
 
@@ -61,6 +66,11 @@ impl GapKind {
             Self::Dictionary => {
                 "a change was compressed with a dictionary Db2 no longer has, so it cannot \
                  be read; REORG RESETDICTIONARY probably ran more than once since"
+            }
+            Self::UnknownRecord => {
+                "the log holds a data manager record db2json does not understand, so the \
+                 table's changes may be missing or wrong; the warning logged when it was read \
+                 names its function code"
             }
         }
     }
@@ -291,6 +301,7 @@ mod tests {
             (GapKind::Load, "LOAD"),
             (GapKind::NotLogged, "NOT LOGGED INITIALLY"),
             (GapKind::CaptureDisabled, "DATA CAPTURE NONE"),
+            (GapKind::UnknownRecord, "does not understand"),
         ] {
             let message = gap(kind, "T", AT).to_string();
             assert!(message.contains(cause), "{message}");

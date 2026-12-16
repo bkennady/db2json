@@ -8,6 +8,9 @@ const BASE_LEN: usize = 40;
 const COMPENSATION_LEN: usize = 56;
 const PROPAGATABLE_COMPENSATION_LEN: usize = 64;
 const FLAG_PROPAGATABLE: u16 = 0x0002;
+/// "Singular transaction (no commit/rollback)" in IBM's header documentation.
+/// Never seen in a capture.
+const FLAG_SINGULAR: u16 = 0x0010;
 
 /// Transaction identifier, unique among a log stream's in-flight transactions.
 /// On pureScale each member writes its own stream, and IBM does not say whether
@@ -66,6 +69,8 @@ pub struct Header {
     pub len: usize,
     pub kind: RecordType,
     pub tid: Tid,
+    /// No commit or abort record will follow for this record's changes.
+    pub singular: bool,
     /// Offset of the record body.
     pub body: usize,
 }
@@ -95,6 +100,7 @@ impl Header {
             len,
             kind,
             tid: Tid(tid),
+            singular: flags & FLAG_SINGULAR != 0,
             body,
         })
     }

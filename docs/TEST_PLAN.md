@@ -39,7 +39,7 @@ has that record yet. Test names are `module::test`; `replay::`, `cli::` and `e2e
 | 1.5 | Start position older than the oldest available log gives a clear error | I | N | Missing |
 | 1.6 | Event IDs and saved position use the LRI (stream ID + LSO / LFS + LSN), not the bare LSN, since LSNs can repeat across log streams | U | W [A] | Partial: events use the type 1 LRI (LFS + LSN); no test across log streams |
 | 1.7 | `DB2READLOG_QUERY` returns initial and next-start LRI; resume uses `nextStartLRI` | I | W [A] | Missing |
-| 1.8 | Start position must be on a record boundary for type-2 LRIs; a misaligned one gives a clear error | U | W [A] | Missing |
+| 1.8 | Start position must be on a record boundary for type-2 LRIs; a misaligned one gives a clear error | U | W [A] | Partial: db2json only accepts type 1 LRIs, so a type 2 start cannot reach `db2ReadLog` (`checkpoint` refuses type 2 in a saved position). What Db2 does with a misaligned type 1 start needs the container (I) |
 | 1.9 | Start-by-time older than any log gives SQL2650N rc 21, reported clearly (11.5.8+) | I | W [A] | Missing |
 
 ## 2. Reading the log (`db2ReadLog`)
@@ -50,8 +50,8 @@ has that record yet. Test names are `module::test`; `replay::`, `cli::` and `e2e
 | 2.2 | Table without `DATA CAPTURE CHANGES` gives a clear error, not silence | I | N | Missing |
 | 2.3 | Read from the current end of log, then see a new insert | I | D `Db2ConnectorIT` (streaming basics) | Done: `e2e_cdc::sql_to_json` |
 | 2.4 | Read across an archived log file (force `ARCHIVE LOG` mid-test) | I | N | Done: `e2e_cdc::sql_to_json`, while running and while stopped |
-| 2.5 | Buffer too small for one record is reported, not truncated | U | N | Missing |
-| 2.6 | Unknown record type stops with its position and type | U | N (delivery rule) | Decide: unknown record types are ignored by design; unknown row formats stop (`parser::an_unknown_row_format_is_not_mistaken_for_bookkeeping`) |
+| 2.5 | Buffer too small for one record is reported, not truncated | U | N | Done: `parser::a_record_cut_off_by_the_end_of_the_buffer_is_an_error_after_the_whole_ones`; what `db2ReadLog` returns for a too-small buffer is 2.11 |
+| 2.6 | Unknown record type stops with its position and type | U | N (delivery rule) | Decide: unknown record types are ignored by design; unknown row formats stop (`parser::an_unknown_row_format_is_not_mistaken_for_bookkeeping`), and so do unknown DMS functions, as `unknown_record` gaps (`parser::an_unknown_dms_function_is_a_gap_in_its_table`) |
 | 2.7 | Truncated / malformed record bytes stop with an error, no panic | U (fuzz-style) | N (delivery rule) | Done: `parser::truncation_at_any_byte_is_an_error_not_a_panic` |
 | 2.8 | Decode the 40-byte log manager header, and the 56/64-byte compensation headers, from captured fixtures | U | W [H] | Done: `header::the_body_starts_after_a_header_sized_by_type_and_flags`, `header::a_record_shorter_than_its_header_is_malformed`, and every replay test |
 | 2.9 | With `DB2READLOG_FILTER_ON`, parse the `db2ReadLogFilterData` prefix (two LRIs, real length, sqlcode) on every record | U | W [A] | Partial: parsed on every replayed record; no dedicated test |
@@ -90,9 +90,9 @@ has that record yet. Test names are `module::test`; `replay::`, `cli::` and `e2e
 | 3.19 | `TRUNCATE TABLE ... IMMEDIATE` and `IMPORT ... REPLACE` (DOM 11): explicit truncate event or stop. Truncate can't be rolled back, which needs a design decision | I | W [D], [TRUNC] | Done: `replay::columns_missing_from_an_old_row_are_flagged_not_guessed`, `e2e_cdc::sql_to_json`; IMPORT REPLACE not tried |
 | 3.20 | `REORG TABLE` (DOM 35) emits nothing and doesn't break later decoding | I | W [D] | Done: `e2e_cdc::sql_to_json` |
 | 3.21 | Create and drop table (DOM 101 / 4) emit no row events | I | W [D] | Done: CREATE TABLE in every capture; DROP TABLE in `replay::a_dropped_compressed_table_is_skipped_like_any_dropped_table` |
-| 3.22 | Range partition attach/detach (update partition state, 137): stop or handle | I | W [D] | Missing |
+| 3.22 | Range partition attach/detach (update partition state, 137): stop or handle | I | W [D] | Partial: 137 stops as an `unknown_record` gap (*hand-built*, `parser::an_unknown_dms_function_is_a_gap_in_its_table`); no capture of attach or detach |
 | 3.23 | Rows changed by triggers, RI cascades, MQT refresh, temporal history and SET INTEGRITY (IUD flags) are tagged or filtered by a stated rule | I | W [D] | Missing |
-| 3.24 | Partial update records carrying only changed bytes: decoder stops if one is met *(unconfirmed that 11.5 writes them)* | U | W | Missing |
+| 3.24 | Partial update records carrying only changed bytes: decoder stops if one is met *(unconfirmed that 11.5 writes them)* | U | W | N/A for now: IBM's data manager page (checked 2026-12-15) lists no such record; 163 always carries full before and after images. Revisit if a capture shows an unknown DMS function |
 
 ## 4. Transactions
 
@@ -110,8 +110,8 @@ has that record yet. Test names are `module::test`; `replay::`, `cli::` and `e2e
 | 4.10 | Normal commit 0x0084 and heuristic commit 0x0087 both release the transaction; heuristic abort 0x0049 discards | U | W [H], [T] | Done (hand-built): `tx_buffer::every_kind_of_commit_releases_the_transaction`, `tx_buffer::heuristic_abort_discards_everything` |
 | 4.11 | XA prepare (0x007C) then commit: changes stay buffered until the commit record | I | W [H], [T] | Partial (hand-built): `tx_buffer::a_prepared_transaction_waits_for_its_commit`; no XA capture |
 | 4.12 | Local/global pending list records (0x008A / 0x0051) at commit don't cause a double emit *(unconfirmed)* | U | W [T] | Partial (hand-built): `tx_buffer::a_pending_list_after_a_commit_does_not_emit_twice` |
-| 4.13 | Subtransaction records (0x0046) tie their changes back to the parent transaction *(unconfirmed how)* | U | W [T] | Missing |
-| 4.14 | Singular-transaction flag (0x0010): changes with no commit/abort follow-up are handled by a stated rule | U | W [H] | Missing |
+| 4.13 | Subtransaction records (0x0046) tie their changes back to the parent transaction *(unconfirmed how)* | U | W [T] | Missing: IBM gives the type but no layout, and no capture has one; needs a workload that produces it |
+| 4.14 | Singular-transaction flag (0x0010): changes with no commit/abort follow-up are handled by a stated rule | U | W [H] | Done (hand-built): rule is stop. `parser::a_singular_transaction_change_stops_with_its_position`, `parser::a_singular_flag_on_a_record_we_ignore_changes_nothing`; flag never captured |
 | 4.15 | Backout free, application info, timestamp and topology records are ignored without error | U | W [H], [T] | Partial (hand-built): `tx_buffer::records_we_do_not_use_change_nothing` |
 | 4.16 | Interleaved transactions committed in reverse start order: events grouped per transaction, in commit order | I | W DBZ-1052 | Partial: `replay::a_transaction_from_a_second_connection_that_commits_first_comes_first` |
 

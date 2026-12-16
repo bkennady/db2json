@@ -138,6 +138,7 @@ tables outside `TABLES`, and in transactions that roll back, are ignored.
 | `not_logged` | `ALTER TABLE ... ACTIVATE NOT LOGGED INITIALLY`, or `CREATE TABLE ... NOT LOGGED INITIALLY` | changes in that transaction |
 | `capture_disabled` | `ALTER TABLE ... DATA CAPTURE NONE` | every later change, until `DATA CAPTURE CHANGES` |
 | `dictionary` | `REORG ... RESETDICTIONARY` on a `COMPRESS YES` table, twice or more while db2json is behind | each change compressed with a dictionary Db2 no longer keeps |
+| `unknown_record` | a data manager log record db2json has never seen, such as attaching a range partition | whatever that record changed; a warning names its function code. Please report it |
 
 To continue, bring the receiver's copy of the table up to date some other way, then add a rule
 to `IGNORE_GAPS` and restart. With the compose file in
@@ -149,7 +150,7 @@ to `IGNORE_GAPS` and restart. With the compose file in
 | `load:APP.STAGING` | every `LOAD` into one table |
 | `not_logged:APP.*` | `NOT LOGGED INITIALLY` on any table in a schema |
 | `dictionary:APP.ORDERS` | every unreadable compressed change in one table, as given in the error |
-| `load,not_logged,capture_disabled,dictionary` | everything: warn and continue |
+| `load,not_logged,capture_disabled,dictionary,unknown_record` | everything: warn and continue |
 
 In TOML: `ignore_gaps = ["load:APP.STAGING", "capture_disabled"]`. Every gap a rule allows is
 still logged as a warning. A table created `NOT LOGGED INITIALLY` counts as a gap even if

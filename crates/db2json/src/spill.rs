@@ -113,6 +113,7 @@ fn write_entry(out: &mut impl Write, entry: &Entry) -> io::Result<()> {
                 GapKind::NotLogged => 1,
                 GapKind::CaptureDisabled => 2,
                 GapKind::Dictionary => 3,
+                GapKind::UnknownRecord => 4,
             },
         ]),
     }
@@ -180,6 +181,7 @@ fn read_entry(input: &mut impl Read) -> io::Result<Entry> {
                 1 => GapKind::NotLogged,
                 2 => GapKind::CaptureDisabled,
                 3 => GapKind::Dictionary,
+                4 => GapKind::UnknownRecord,
                 other => return Err(bad_tag(other)),
             })
         }
@@ -240,6 +242,7 @@ mod tests {
             Op::Gap(GapKind::NotLogged),
             Op::Gap(GapKind::CaptureDisabled),
             Op::Gap(GapKind::Dictionary),
+            Op::Gap(GapKind::UnknownRecord),
         ];
         let table = TableId {
             tablespace: 2,

@@ -46,7 +46,7 @@ pub struct Settings {
     pub on_decode_error: Option<OnDecodeError>,
     /// Changes missing from the log to carry on past instead of stopping, comma
     /// separated: KIND[:SCHEMA.TABLE][@PART1:PART2], where KIND is load,
-    /// not_logged or capture_disabled
+    /// not_logged, capture_disabled, dictionary or unknown_record
     #[arg(long, global = true, env = "IGNORE_GAPS", value_delimiter = ',')]
     pub ignore_gaps: Option<Vec<String>>,
     #[arg(long, global = true, env = "CHECKPOINT_PATH")]

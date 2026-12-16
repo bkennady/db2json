@@ -24,6 +24,11 @@ pub enum ParseError {
     Malformed(String),
     #[error("Db2 could not decompress a row image (sqlcode {0})")]
     Decompression(i32),
+    #[error(
+        "log record {0} is flagged as a singular transaction, with no commit or rollback to \
+         follow; db2json has never seen one and cannot tell whether its changes are permanent"
+    )]
+    SingularTransaction(Lri),
 }
 
 /// Size of the `db2ReadLogFilterData` prefix: two 24-byte LRIs, the record
@@ -164,12 +169,17 @@ fn parse_one(buf: &[u8]) -> Result<(LogRecord<'_>, &[u8]), ParseError> {
             time: cursor::u32(body, 0)?,
         },
         RecordType::Abort => Body::Abort,
-        RecordType::Normal => parse_normal(body)?,
-        RecordType::Compensation => parse_compensation(body)?,
+        RecordType::Normal => parse_normal(body, lri)?,
+        RecordType::Compensation => parse_compensation(body, lri)?,
         RecordType::Other(LOAD_START) => parse_load(body)?,
         RecordType::Other(TABLE_DESCRIPTOR) => parse_table_descriptor(body)?,
         RecordType::Other(_) => Body::Ignored,
     };
+    // Changes outside the commit/abort protocol would sit in `TxBuffer` forever,
+    // never emitted and holding the restart position back, so they stop us.
+    if header.singular && body != Body::Ignored {
+        return Err(ParseError::SingularTransaction(lri));
+    }
     Ok((
         LogRecord {
             lri,
@@ -272,9 +282,25 @@ fn rid(buf: &[u8], at: usize) -> Result<Rid, ParseError> {
     Ok(Rid(out))
 }
 
-fn parse_normal(body: &[u8]) -> Result<Body<'_>, ParseError> {
+/// A DMS record we have no rule for. It may change rows we cannot see, so it is
+/// a gap in its table: one we emit stops, unless `IGNORE_GAPS` allows it.
+fn unknown_dms(function: u8, table: TableId, lri: Lri) -> Body<'static> {
+    tracing::warn!(
+        function,
+        tablespace = table.tablespace,
+        object = table.object,
+        %lri,
+        "unknown data manager log record"
+    );
+    Body::Gap {
+        table,
+        kind: GapKind::UnknownRecord,
+    }
+}
+
+fn parse_normal(body: &[u8], lri: Lri) -> Result<Body<'_>, ParseError> {
     match (cursor::u8(body, 0)?, cursor::u8(body, 1)?) {
-        (DMS, function) => parse_dms(function, body),
+        (DMS, function) => parse_dms(function, body, lri),
         (DOM, function) => {
             // Bytes 2..6 name the object acted on, 6..10 the table owning it.
             let table = table_id(body, 6)?;
@@ -294,7 +320,7 @@ fn parse_normal(body: &[u8]) -> Result<Body<'_>, ParseError> {
     }
 }
 
-fn parse_dms(function: u8, body: &[u8]) -> Result<Body<'_>, ParseError> {
+fn parse_dms(function: u8, body: &[u8], lri: Lri) -> Result<Body<'_>, ParseError> {
     let table = table_id(body, 2)?;
     let one = |change| {
         Ok(Body::Rows {
@@ -364,11 +390,11 @@ fn parse_dms(function: u8, body: &[u8]) -> Result<Body<'_>, ParseError> {
                 Body::Ignored
             })
         }
-        _ => Ok(Body::Ignored),
+        _ => Ok(unknown_dms(function, table, lri)),
     }
 }
 
-fn parse_compensation(body: &[u8]) -> Result<Body<'_>, ParseError> {
+fn parse_compensation(body: &[u8], lri: Lri) -> Result<Body<'_>, ParseError> {
     if cursor::u8(body, 0)? != DMS {
         return Ok(Body::Ignored);
     }
@@ -381,6 +407,8 @@ fn parse_compensation(body: &[u8]) -> Result<Body<'_>, ParseError> {
     };
     match cursor::u8(body, 1)? {
         110 | 131 => one(Undo::Insert(rid(body, 12)?)),
+        // Undo add/alter/drop column and rename: the definition changes back.
+        104 | 115 | 119 | 123 | 170 => Ok(Body::TableAltered(table)),
         111 | 166 => one(Undo::Delete(rid(body, 12)?)),
         112 => one(Undo::Update(rid(body, 12)?)),
         168 => {
@@ -391,7 +419,7 @@ fn parse_compensation(body: &[u8]) -> Result<Body<'_>, ParseError> {
                 .collect::<Result<_, ParseError>>()?;
             Ok(Body::Undo { table, undone })
         }
-        _ => Ok(Body::Ignored),
+        function => Ok(unknown_dms(function, table, lri)),
     }
 }
 
@@ -654,6 +682,80 @@ mod tests {
                 Body::Commit { time: 0 }
             ]
         );
+    }
+
+    #[test]
+    fn a_record_cut_off_by_the_end_of_the_buffer_is_an_error_after_the_whole_ones() {
+        // A record longer than the buffer must never be read as a shorter one.
+        let mut body = dms(162, 1, &[0, 0]);
+        body.extend(row(42));
+        let whole = record(0x4E, 1, 10, &body);
+        let mut buf = whole.clone();
+        buf.extend(&whole[..whole.len() - 1]);
+        let parsed: Vec<_> = records(&buf).collect();
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed[0].is_ok());
+        assert!(
+            matches!(parsed[1], Err(ParseError::Truncated { .. })),
+            "{:?}",
+            parsed[1]
+        );
+    }
+
+    /// Sets the log manager header's flags of the record that starts `buf`.
+    fn set_flags(buf: &mut [u8], flags: u16) {
+        buf[FILTER_DATA_LEN + 6..FILTER_DATA_LEN + 8].copy_from_slice(&flags.to_le_bytes());
+    }
+
+    #[test]
+    fn a_singular_transaction_change_stops_with_its_position() {
+        let mut insert = dms(162, 1, &[0, 0]);
+        insert.extend(row(42));
+        for (kind, body) in [(0x4E, insert), (0x84, vec![0; 8]), (0x41, vec![])] {
+            let mut buf = record(kind, 1, 10, &body);
+            set_flags(&mut buf, 0x0012);
+            assert_eq!(
+                records(&buf).next().unwrap().unwrap_err(),
+                ParseError::SingularTransaction(Lri::new(1, 10)),
+                "type {kind:#06x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_singular_flag_on_a_record_we_ignore_changes_nothing() {
+        let mut buf = record(0x72, 1, 10, &[0; 8]);
+        set_flags(&mut buf, 0x0012);
+        assert_eq!(records(&buf).next().unwrap().unwrap().body, Body::Ignored);
+    }
+
+    #[test]
+    fn an_unknown_dms_function_is_a_gap_in_its_table() {
+        // 137 (partition state), 171 (row version) and 211 (out-of-row data) are
+        // documented by IBM but never captured; 200 is not documented at all.
+        let unknown = Body::Gap {
+            table: TABLE,
+            kind: GapKind::UnknownRecord,
+        };
+        for function in [137, 171, 211, 200] {
+            let buf = record(0x4E, 1, 10, &dms(function, 1, &[0; 8]));
+            let body = records(&buf).next().unwrap().unwrap().body;
+            assert_eq!(body, unknown, "normal {function}");
+        }
+        for function in [108, 172, 212, 200] {
+            let buf = record(0x43, 1, 10, &dms(function, 1, &[0; 8]));
+            let body = records(&buf).next().unwrap().unwrap().body;
+            assert_eq!(body, unknown, "compensation {function}");
+        }
+    }
+
+    #[test]
+    fn undoing_a_column_change_marks_the_table_altered() {
+        for function in [104, 115, 119, 123, 170] {
+            let buf = record(0x43, 1, 10, &dms(function, 1, &[]));
+            let body = records(&buf).next().unwrap().unwrap().body;
+            assert_eq!(body, Body::TableAltered(TABLE), "{function}");
+        }
     }
 
     #[test]

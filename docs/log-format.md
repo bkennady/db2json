@@ -14,7 +14,7 @@ With the filter on, each record follows a 56-byte `db2ReadLogFilterData`:
 |---|---|---|
 | 0 | 24 | Type 1 LRI: type, part1 (LFS), part2 (LSN) |
 | 24 | 24 | Type 2 LRI: type, log stream, LSO |
-| 48 | 4 | Record length in the log |
+| 48 | 4 | Record length in the log (see below) |
 | 52 | 4 | sqlcode; anything but zero means Db2 could not prepare the record |
 
 **Observed** on Db2 12.1.6 and 11.5.9 (every fixture, checked by
@@ -23,6 +23,12 @@ and log stream 0 on every record, and type 1 LRIs strictly increase. The log str
 of the log manager header (offset 38) holds unrelated values on non-compensation records
 (256, 8224, 52428 …), as IBM says it is "not set" there. db2json takes a record's log
 stream from the type 2 LRI, never from the header.
+
+**Observed** on Db2 12.1.6 and 11.5.9 (`replay::the_prefix_length_is_the_logged_size_and_the_header_length_the_expanded_one`):
+the length at offset 48 is the record's size in the log, so for a compressed row change it is
+smaller than the length in the log manager header, which covers the expanded record that
+follows. Three records in `db2-12.1` differ (89 vs 155, 138 vs 270, 107 vs 126 bytes), all
+DMS row changes. The header length is the one to step by.
 
 **pureScale (documentation only, never captured).** IBM says `db2ReadLog` merges every
 member's log stream and returns records "in the order in which they took effect", and that
@@ -64,7 +70,7 @@ the 34 bytes that follow. Nothing after the DMS header can be read, so db2json r
 |---|---|---|
 | 0 | 4 | Record length, header included |
 | 4 | 2 | Record type |
-| 6 | 2 | Flags; `0x0002` is propagatable |
+| 6 | 2 | Flags; `0x0002` is propagatable, `0x0010` a singular transaction (see below) |
 | 8 | 24 | LSN, LFS, LSO of the transaction's previous record |
 | 32 | 6 | Transaction ID |
 | 38 | 2 | Log stream |
@@ -78,6 +84,13 @@ The header is 40 bytes, 56 for a compensation record, and 64 for a propagatable 
 | `0x41`, `0x49` | Abort |
 | `0x4E` | Normal |
 | `0x43` | Compensation |
+
+IBM lists flag `0x0010` as "Singular transaction (no commit/rollback)" and says nothing more.
+No capture has it: the flags seen are `0x0001`, `0x0002`, `0x0040`, `0x0200`, `0x0400` and
+`0x2000`. Its changes would never be committed in `TxBuffer`, so a flagged record that
+changes anything stops the parser with `ParseError::SingularTransaction`; on a record that is
+ignored anyway it changes nothing. Type `0x0046` (subtransaction) is also documented without a
+layout and never captured; it is ignored.
 
 Every commit body starts with the commit time. The documentation calls it an 8-byte count
 of seconds. **Observed:** the low 4 bytes are seconds since 1970, and the high 4 are a
@@ -98,6 +111,16 @@ Component 1 is DMS, for row changes. Component 4 is DOM, for whole objects.
 | 131, 166, 168 | Undo for 165, 164, 167 | 12 (168: from 20) | |
 | 102, 169, 113, 122 | Add, drop, alter column; rename | | |
 | 124 | Alter table attributes | | |
+
+Any other DMS function, in a normal or a compensation record, is a gap of kind
+`unknown_record` in its table, and a warning names the function. That includes functions IBM
+documents but no capture has shown, such as 137 (update partition state), 171 (changing row
+version) and 211 (start of out-of-row data) in normal records, and 108, 172 and 212 in
+compensation records. In compensation records, 104, 115, 119, 123 and 170 (undo add, alter and
+drop column, and rename) mark the table altered. **Observed** in every capture: normal records
+carry only 102, 113, 124 and 161–165, and compensation records only 110–112
+(`replay::every_captured_data_manager_record_is_one_we_know`). Function 211 does appear,
+but only in type `0x0055` records, which are ignored.
 
 DOM functions used are 4 (drop), 11 (truncate), 12 (not logged initially), 35 (reorg) and
 101 (create). **Observed:** `ALTER TABLE ... ACTIVATE NOT LOGGED INITIALLY` writes DOM 12 for
