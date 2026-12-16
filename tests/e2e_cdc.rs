@@ -164,9 +164,18 @@ fn checkpoint() -> Value {
     serde_json::from_str(&text).unwrap()
 }
 
+/// Held by tests that write to TESTDB tables the service emits, so that their
+/// events cannot reach the sink while `sql_to_json` counts what arrives.
+static TESTDB_WRITES: Mutex<()> = Mutex::new(());
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Docker; takes minutes on first run"]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "the lock is only taken by other tests, each on its own thread"
+)]
 async fn sql_to_json() {
+    let _writes = TESTDB_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     // A run that failed during the LOAD step leaves db2json stopped at that gap.
     // Allow it, as an operator would.
     let stuck = stuck_at_the_load_gap();
@@ -629,4 +638,99 @@ fn reading_the_log_ends_with_a_clean_disconnect() {
     assert_eq!(status, Some(0), "{log}");
     assert!(log.contains("captured"), "{log}");
     assert!(!log.contains("WARN"), "{log}");
+}
+
+/// `text` without terminal colour codes, which `tracing` writes into the log.
+fn strip_ansi(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            chars.by_ref().find(|&c| c == 'm');
+        } else {
+            plain.push(c);
+        }
+    }
+    plain
+}
+
+/// One value from `MON_GET_TRANSACTION_LOG`, such as `CURRENT_ACTIVE_LOG`.
+fn log_number(column: &str) -> u64 {
+    let output = db2_shell(&format!(
+        "db2 connect to TESTDB >/dev/null && \
+         db2 -x 'SELECT {column} FROM TABLE(MON_GET_TRANSACTION_LOG(-1))'; \
+         rc=$?; db2 connect reset >/dev/null; exit $rc"
+    ));
+    output
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("{column}: {output}"))
+}
+
+#[test]
+#[ignore = "needs Docker"]
+fn records_whose_log_file_is_only_in_the_archive_are_read() {
+    stack();
+    let _writes = TESTDB_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    sql("DROP TABLE IF EXISTS E2E_ARCHIVE;
+         CREATE TABLE E2E_ARCHIVE (ID INT NOT NULL) DATA CAPTURE CHANGES;
+         COMMIT;");
+
+    // Where the log ends, and the file it ends in, before the change.
+    let (status, log) = run_once(&[("START_FROM", "current")], &["capture", "/tmp/capture"]);
+    assert_eq!(status, Some(0), "{log}");
+    let log = strip_ansi(&log);
+    let from = log
+        .split_once("next=")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no position in the log:\n{log}"))
+        .to_string();
+    let file = log_number("CURRENT_ACTIVE_LOG");
+    sql("INSERT INTO E2E_ARCHIVE VALUES (7); COMMIT;");
+
+    // Close files until the one holding the change has left the log path. A
+    // file stays active while the buffer pool holds pages changed in it, and an
+    // inactive one is removed from the log path only at a later switch.
+    let name = format!("S{file:07}.LOG");
+    let copies = || -> Vec<String> {
+        db2_shell(&format!(
+            "find /database/data/db2inst1/NODE0000/SQL00001 /database/logs/db2inst1/TESTDB \
+             -name {name}"
+        ))
+        .lines()
+        .map(str::to_string)
+        .collect()
+    };
+    let archived_only =
+        |found: &[String]| found.len() == 1 && found[0].starts_with("/database/logs/");
+    let mut found = copies();
+    for _ in 0..8 {
+        if archived_only(&found) {
+            break;
+        }
+        sql("FLUSH BUFFERPOOLS ALL;");
+        archive_log();
+        found = copies();
+    }
+    assert!(
+        archived_only(&found),
+        "{name} should be in the archive only: {found:?}"
+    );
+
+    let events = db2json_shell(
+        &format!(
+            "START_FROM={from} db2json capture /tmp/capture >/dev/null 2>&1 \
+             && db2json replay /tmp/capture 2>/dev/null"
+        ),
+        "",
+    );
+    let ids: Vec<_> = events
+        .lines()
+        .map(|line| serde_json::from_str::<ChangeEvent>(line).unwrap())
+        .filter(|e| e.metadata.table == "E2E_ARCHIVE")
+        .map(|e| e.after.unwrap()["ID"].clone())
+        .collect();
+    assert_eq!(ids, [json!(7)]);
+
+    sql("DROP TABLE E2E_ARCHIVE; COMMIT;");
 }
