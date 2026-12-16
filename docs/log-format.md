@@ -64,6 +64,23 @@ compressed: its first byte is `0x81`, and the length at its offset 2 (`0x32`) is
 the 34 bytes that follow. Nothing after the DMS header can be read, so db2json reports a
 `dictionary` gap for the table and moves on by the record length in the header.
 
+## `db2ReadLog` errors
+
+**Observed** on Db2 12.1.6 (`e2e_cdc::a_start_position_db2_cannot_read_stops_and_is_not_saved`,
+`e2e_cdc::a_saved_position_whose_log_is_gone_stops_and_keeps_the_checkpoint`,
+`e2e_cdc::a_database_with_circular_logging_is_refused_at_startup`):
+
+| Start | Result |
+|---|---|
+| `1:1`, whose file `S0000000.LOG` is in neither the log path nor the archive | SQL2657N, tokens `S0000000.LOG 0`. Db2 does not move forward to the oldest file it has |
+| `0:0` or `1:0` | SQL2650N, tokens `piStartLRI db2ReadLog 4` |
+| Any, on a database with `LOGARCHMETH1` and `LOGARCHMETH2` `OFF` | SQL2651N, no tokens. `DB2READLOG_QUERY` fails the same way |
+
+The read fails before any record is returned, and the next connection reads normally. With
+the CLI's default autocommit, `SQLDisconnect` after `db2ReadLog` succeeded on 12.1.6 without
+a commit or rollback first. db2json rolls back anyway, as IBM asks, and warns if either call
+fails (`e2e_cdc::reading_the_log_ends_with_a_clean_disconnect`).
+
 ## Log manager header
 
 | Offset | Size | |

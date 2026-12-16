@@ -90,7 +90,7 @@ mod live {
     use db2json::config::{Settings, SinkConfig, StartFrom};
     use db2json::decode::{Decoder, TableFilter};
     use db2json::lri::Lri;
-    use db2json::pipeline;
+    use db2json::pipeline::{self, LogSource};
     use db2json::schema::SchemaCache;
     use db2json::sink::{EventSink, HttpSink, Shutdown, StdoutSink};
     use db2json::topology::Topology;
@@ -137,12 +137,30 @@ mod live {
         Ok(Topology::PureScale)
     }
 
+    /// Most tables named in the error about DATA CAPTURE NONE.
+    const UNCAPTURED_SHOWN: usize = 20;
+
+    /// Stops if a table the filter lets through has DATA CAPTURE NONE: its
+    /// changes would be missing without a sign.
+    ///
     /// Warns about patterns that match no table: a typo or a name in the wrong
     /// case would otherwise emit nothing, silently. Not an error, because the
     /// table may be created later.
-    fn check_filter(filter: &TableFilter, client: &mut Client) -> anyhow::Result<()> {
+    fn check_tables(filter: &TableFilter, client: &mut Client) -> anyhow::Result<()> {
         let tables = client.tables()?;
-        let report = filter.report(tables.iter().map(|(s, t)| (s.as_str(), t.as_str())));
+        let report = filter.report(&tables);
+        if !report.uncaptured.is_empty() {
+            let count = report.uncaptured.len();
+            let mut names = report.uncaptured[..count.min(UNCAPTURED_SHOWN)].join(", ");
+            if count > UNCAPTURED_SHOWN {
+                names += &format!(" and {} more", count - UNCAPTURED_SHOWN);
+            }
+            anyhow::bail!(
+                "{count} table(s) that TABLES and EXCLUDE_TABLES let through have DATA CAPTURE \
+                 NONE, so their changes cannot be read from the log: {names}; run ALTER TABLE \
+                 ... DATA CAPTURE CHANGES on them, or leave them out with EXCLUDE_TABLES"
+            );
+        }
         for pattern in &report.unmatched {
             tracing::warn!(
                 pattern,
@@ -176,13 +194,16 @@ mod live {
         let ignore_gaps = settings.ignore_gaps()?;
         let mut client = connect(settings)?;
         let topology = topology(settings, &mut client)?;
-        check_filter(&filter, &mut client)?;
+        check_tables(&filter, &mut client)?;
 
         let checkpoints = CheckpointStore::new(settings.checkpoint_path(), client.database());
         let start = match checkpoints.load()? {
             Some(position) => position,
             None => {
                 let restart = first_position(settings, &mut client)?;
+                // Saved, a position Db2 cannot read would fail every restart, even
+                // after START_FROM is corrected.
+                client.read(restart, &mut Vec::new())?;
                 let position = Position {
                     restart,
                     committed: None,

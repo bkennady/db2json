@@ -10,6 +10,7 @@ use std::str::FromStr;
 use anyhow::{Context, anyhow, bail};
 use db2_sys as ffi;
 
+use crate::decode::{CatalogTable, DataCapture};
 use crate::lri::Lri;
 use crate::parser::TableId;
 use crate::pipeline::{LogSource, Read};
@@ -169,16 +170,29 @@ impl Client {
         Ok(count > 0)
     }
 
-    /// Every table whose changes could be emitted, as `(schema, table)`.
-    pub fn tables(&mut self) -> anyhow::Result<Vec<(String, String)>> {
+    /// Every table whose changes could be emitted.
+    pub fn tables(&mut self) -> anyhow::Result<Vec<CatalogTable>> {
         self.query(
-            "SELECT TABSCHEMA, TABNAME FROM SYSCAT.TABLES WHERE TYPE IN ('T', 'S', 'H', 'U')",
+            "SELECT TABSCHEMA, TABNAME, DATACAPTURE FROM SYSCAT.TABLES \
+             WHERE TYPE IN ('T', 'S', 'H', 'U')",
         )
         .context("listing tables")?
         .into_iter()
-        .map(|row| match &row[..] {
-            [Some(schema), Some(name)] => Ok((schema.trim_end().to_string(), name.clone())),
-            _ => bail!("unexpected catalog row {row:?}"),
+        .map(|row| {
+            let [Some(schema), Some(name), Some(capture)] = &row[..] else {
+                bail!("unexpected catalog row {row:?}")
+            };
+            let data_capture = match capture.trim() {
+                "N" => DataCapture::None,
+                // L also logs LONG VARCHAR columns in full.
+                "Y" | "L" => DataCapture::Changes,
+                other => bail!("{schema}.{name} has unknown DATACAPTURE {other:?}"),
+            };
+            Ok(CatalogTable {
+                schema: schema.trim_end().to_string(),
+                name: name.clone(),
+                data_capture,
+            })
         })
         .collect()
     }
@@ -304,12 +318,21 @@ impl Client {
             let detail = sqlca.sqlerrmc;
             let detail: Vec<u8> = detail.iter().map(|&c| c as u8).collect();
             let detail = c_text(&detail).replace('\u{FFFD}', " ");
+            let detail = detail.trim();
             let hint = match code {
                 ffi::SQLU_RLOG_DB_NOT_READABLE => {
                     ": the database uses circular logging; set LOGARCHMETH1 and take a backup"
                 }
+                // The tokens name the missing file.
                 ffi::SQLU_RLOG_EXTENT_REQUIRED => {
-                    ": a log file we need has been removed; restore it to the archive path"
+                    ": a log file it needs is in neither the log path nor the archive; \
+                     restore it there. If it is lost, so are the changes in it: to go on \
+                     without them, delete the checkpoint and set START_FROM"
+                }
+                // Seen for 0:0 and for LSN 0, with tokens "piStartLRI db2ReadLog 4".
+                -2650 if detail.starts_with("piStartLRI") => {
+                    ": Db2 does not accept the start position; use one it reported, such as \
+                     an event's lri, or START_FROM=current"
                 }
                 -1092 => ": reading the log needs SYSADM or DBADM authority",
                 -1273 => {
@@ -318,7 +341,12 @@ impl Client {
                 }
                 _ => "",
             };
-            bail!("db2ReadLog failed with SQL{code} ({}){hint}", detail.trim());
+            let detail = if detail.is_empty() {
+                String::new()
+            } else {
+                format!(" ({detail})")
+            };
+            bail!("db2ReadLog failed with SQL{code}{detail}{hint}");
         }
         Ok((info, code))
     }
@@ -368,9 +396,29 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
+        // IBM says to end the unit of work after the last db2ReadLog, or the
+        // disconnect can fail with CLI0116E. Nothing here writes, so rolling back
+        // loses nothing.
         // SAFETY: the connection handle is live until its field is dropped.
-        // Disconnecting a handle that never connected is a harmless error.
-        unsafe { ffi::SQLDisconnect(self.dbc.raw) };
+        let rc = unsafe {
+            ffi::SQLEndTran(
+                ffi::SQL_HANDLE_DBC as i16,
+                self.dbc.raw,
+                ffi::SQL_ROLLBACK as i16,
+            )
+        };
+        if !succeeded(rc) {
+            tracing::warn!(
+                "ending the transaction before disconnecting failed: {:#}",
+                self.dbc.diagnostic()
+            );
+        }
+        // SAFETY: the connection handle is live until its field is dropped, and
+        // only `connect` creates a `Client`, after connecting.
+        let rc = unsafe { ffi::SQLDisconnect(self.dbc.raw) };
+        if !succeeded(rc) {
+            tracing::warn!("disconnecting from Db2 failed: {:#}", self.dbc.diagnostic());
+        }
     }
 }
 
@@ -384,7 +432,9 @@ fn lri(raw: ffi::db2LRI) -> anyhow::Result<Lri> {
 impl LogSource for Client {
     fn read(&mut self, from: Lri, buf: &mut Vec<u8>) -> anyhow::Result<Read> {
         buf.resize(self.buffer_bytes as usize, 0);
-        let (info, code) = self.read_log(ffi::DB2READLOG_READ, Some(from), buf)?;
+        let (info, code) = self
+            .read_log(ffi::DB2READLOG_READ, Some(from), buf)
+            .with_context(|| format!("reading the log from LRI {from}"))?;
         if code == ffi::SQLU_RLOG_LSNS_REUSED as i32 {
             bail!(
                 "log positions from {from} on were reused after a restore or rollforward; the \

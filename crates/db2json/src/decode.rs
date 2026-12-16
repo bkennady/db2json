@@ -75,6 +75,22 @@ impl fmt::Display for Pattern {
     }
 }
 
+/// Whether a table's changes are logged in full (`SYSCAT.TABLES.DATACAPTURE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataCapture {
+    /// Changes are logged only as far as recovery needs: not enough to decode.
+    None,
+    Changes,
+}
+
+/// A table as the catalog lists it at startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogTable {
+    pub schema: String,
+    pub name: String,
+    pub data_capture: DataCapture,
+}
+
 /// How a filter compares with the tables that exist.
 #[derive(Debug, PartialEq, Eq)]
 pub struct FilterReport {
@@ -82,6 +98,9 @@ pub struct FilterReport {
     pub unmatched: Vec<String>,
     /// Whether any table would be emitted.
     pub accepts_any: bool,
+    /// Tables the filter lets through whose changes cannot be read, as
+    /// `SCHEMA.TABLE`.
+    pub uncaptured: Vec<String>,
 }
 
 impl TableFilter {
@@ -109,20 +128,30 @@ impl TableFilter {
             && !self.exclude.iter().any(|p| p.matches(schema, table))
     }
 
-    /// Compares the filter with `tables`, as `(schema, table)`, so that a typo in a
-    /// pattern can be reported instead of silently emitting nothing.
-    pub fn report<'a>(&self, tables: impl IntoIterator<Item = (&'a str, &'a str)>) -> FilterReport {
-        let tables: Vec<_> = tables.into_iter().collect();
+    /// Compares the filter with `tables`, so that a typo in a pattern, or a table
+    /// whose changes would be missing, is reported instead of passed over.
+    pub fn report(&self, tables: &[CatalogTable]) -> FilterReport {
+        let accepted = |t: &&CatalogTable| self.accepts_name(&t.schema, &t.name);
         let unmatched = self
             .include
             .iter()
             .chain(&self.exclude)
-            .filter(|p| !tables.iter().any(|(s, t)| p.matches(s, t)))
+            .filter(|p| !tables.iter().any(|t| p.matches(&t.schema, &t.name)))
             .map(Pattern::to_string)
+            .collect();
+        // Schemas starting with SYS belong to Db2 (CREATE SCHEMA refuses them,
+        // SQL0553N), so they count only if an include pattern asks for them.
+        let uncaptured = tables
+            .iter()
+            .filter(accepted)
+            .filter(|t| t.data_capture == DataCapture::None)
+            .filter(|t| !(self.include.is_empty() && t.schema.starts_with("SYS")))
+            .map(|t| format!("{}.{}", t.schema, t.name))
             .collect();
         FilterReport {
             unmatched,
-            accepts_any: tables.iter().any(|(s, t)| self.accepts_name(s, t)),
+            accepts_any: tables.iter().any(|t| accepted(&t)),
+            uncaptured,
         }
     }
 }
@@ -445,21 +474,38 @@ mod tests {
         assert!(TableFilter::default().excluding(&["AUDIT"]).is_err());
     }
 
+    fn catalog(tables: &[(&str, &str, DataCapture)]) -> Vec<CatalogTable> {
+        tables
+            .iter()
+            .map(|&(schema, name, data_capture)| CatalogTable {
+                schema: schema.into(),
+                name: name.into(),
+                data_capture,
+            })
+            .collect()
+    }
+
     #[test]
     fn patterns_that_match_no_table_are_reported() {
-        let tables = [("APP", "ORDERS"), ("APP", "AUDIT"), ("Lower", "t")];
+        let on = DataCapture::Changes;
+        let tables = catalog(&[
+            ("APP", "ORDERS", on),
+            ("APP", "AUDIT", on),
+            ("Lower", "t", on),
+        ]);
         let report = |include: &[&str], exclude: &[&str]| {
             TableFilter::parse(include)
                 .unwrap()
                 .excluding(exclude)
                 .unwrap()
-                .report(tables)
+                .report(&tables)
         };
         assert_eq!(
             report(&["APP.*", "Lower.t"], &["APP.AUDIT"]),
             FilterReport {
                 unmatched: vec![],
-                accepts_any: true
+                accepts_any: true,
+                uncaptured: vec![],
             }
         );
         // Names are exact, so a pattern in the wrong case matches nothing.
@@ -467,7 +513,8 @@ mod tests {
             report(&["APP.ORDRES", "LOWER.T"], &["APP.NOPE"]),
             FilterReport {
                 unmatched: vec!["APP.ORDRES".into(), "LOWER.T".into(), "APP.NOPE".into()],
-                accepts_any: false
+                accepts_any: false,
+                uncaptured: vec![],
             }
         );
         // Every pattern matches, but everything included is also excluded.
@@ -475,10 +522,35 @@ mod tests {
             report(&["APP.AUDIT"], &["APP.*"]),
             FilterReport {
                 unmatched: vec![],
-                accepts_any: false
+                accepts_any: false,
+                uncaptured: vec![],
             }
         );
         assert!(report(&[], &[]).accepts_any);
+    }
+
+    #[test]
+    fn tables_without_data_capture_that_the_filter_lets_through_are_reported() {
+        use DataCapture::{Changes, None};
+        let tables = catalog(&[
+            ("APP", "ORDERS", Changes),
+            ("APP", "NOTES", None),
+            ("OTHER", "LOG", None),
+            ("SYSTOOLS", "HMON_ATM_INFO", None),
+        ]);
+        let report = |include: &[&str], exclude: &[&str]| {
+            TableFilter::parse(include)
+                .unwrap()
+                .excluding(exclude)
+                .unwrap()
+                .report(&tables)
+                .uncaptured
+        };
+        assert_eq!(report(&[], &[]), ["APP.NOTES", "OTHER.LOG"]);
+        assert_eq!(report(&["APP.*"], &[]), ["APP.NOTES"]);
+        assert_eq!(report(&[], &["APP.NOTES", "OTHER.*"]), Vec::<String>::new());
+        // Db2's own tables count only when asked for by name.
+        assert_eq!(report(&["SYSTOOLS.*"], &[]), ["SYSTOOLS.HMON_ATM_INFO"]);
     }
 
     #[test]

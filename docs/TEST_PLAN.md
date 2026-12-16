@@ -34,9 +34,9 @@ has that record yet. Test names are `module::test`; `replay::`, `cli::` and `e2e
 |---|------|------|--------|---|
 | 1.1 | Parse and format a log position; round-trip through the saved form | U | D `Db2ChangeTableTest`, `SourceInfoTest.changeLsnIsPresent` | Done: `lri::parses_what_it_prints` |
 | 1.2 | Order positions correctly, including across log-file boundaries | U | D `Lsn` ordering in `verifyOffsets` | Done: `lri::orders_by_part1_then_part2` |
-| 1.3 | Null/zero position is handled explicitly (start-from-current) | U | D `Db2ConnectionIT.shouldReturnNullForNullLsn` | Partial: `config::without_a_start_position_reading_starts_at_the_current_end_of_the_log`; what `db2ReadLog` does with an explicit `0:0` is untested |
+| 1.3 | Null/zero position is handled explicitly (start-from-current) | U | D `Db2ConnectionIT.shouldReturnNullForNullLsn` | Done: `config::without_a_start_position_reading_starts_at_the_current_end_of_the_log`; an explicit `0:0` gets SQL2650N from Db2, reported with a hint and not saved (`e2e_cdc::a_start_position_db2_cannot_read_stops_and_is_not_saved`) |
 | 1.4 | Keep the change position and commit position separate on every event | U | D `SourceInfoTest.changeLsnIsPresent`, `commitLsnIsPresent` | Done: `metadata.commit_lri` beside `lri`; `replay::every_event_carries_its_transactions_commit_position`, `replay::the_commit_position_orders_transactions_that_started_in_the_other_order`, `pipeline::events_sent_again_after_a_lost_checkpoint_are_identical`, `e2e_cdc::sql_to_json` |
-| 1.5 | Start position older than the oldest available log gives a clear error | I | N | Missing |
+| 1.5 | Start position older than the oldest available log gives a clear error | I | N | Done: SQL2657N names the file, the error names the LRI, and the position is not saved (`e2e_cdc::a_start_position_db2_cannot_read_stops_and_is_not_saved`) |
 | 1.6 | Event IDs and saved position use the LRI (stream ID + LSO / LFS + LSN), not the bare LSN, since LSNs can repeat across log streams | U | W [A] | Partial: events use the type 1 LRI (LFS + LSN); no test across log streams |
 | 1.7 | `DB2READLOG_QUERY` returns initial and next-start LRI; resume uses `nextStartLRI` | I | W [A] | Missing |
 | 1.8 | Start position must be on a record boundary for type-2 LRIs; a misaligned one gives a clear error | U | W [A] | Partial: db2json only accepts type 1 LRIs, so a type 2 start cannot reach `db2ReadLog` (`checkpoint` refuses type 2 in a saved position). What Db2 does with a misaligned type 1 start needs the container (I) |
@@ -46,8 +46,8 @@ has that record yet. Test names are `module::test`; `replay::`, `cli::` and `e2e
 
 | # | Test | Kind | Source | Status |
 |---|------|------|--------|---|
-| 2.1 | Connect and confirm the database has `LOGARCHMETH1` set and tables have `DATA CAPTURE CHANGES` | I | D `Db2ConnectionIT.shouldEnableCdcForDatabase` | Missing |
-| 2.2 | Table without `DATA CAPTURE CHANGES` gives a clear error, not silence | I | N | Missing |
+| 2.1 | Connect and confirm the database has `LOGARCHMETH1` set and tables have `DATA CAPTURE CHANGES` | I | D `Db2ConnectionIT.shouldEnableCdcForDatabase` | Done: logging through 2.18; capture through 2.2. A startup query of `LOGARCHMETH1` was not added: `db2ReadLog` already refuses with SQL2651N, before any record |
+| 2.2 | Table without `DATA CAPTURE CHANGES` gives a clear error, not silence | I | N | Done: startup stops listing the tables the filter lets through that have `DATA CAPTURE NONE`, outside `SYS*` unless asked for (`decode::tables_without_data_capture_that_the_filter_lets_through_are_reported`, `e2e_cdc::a_table_without_data_capture_stops_startup_unless_excluded`) |
 | 2.3 | Read from the current end of log, then see a new insert | I | D `Db2ConnectorIT` (streaming basics) | Done: `e2e_cdc::sql_to_json` |
 | 2.4 | Read across an archived log file (force `ARCHIVE LOG` mid-test) | I | N | Done: `e2e_cdc::sql_to_json`, while running and while stopped |
 | 2.5 | Buffer too small for one record is reported, not truncated | U | N | Done: `parser::a_record_cut_off_by_the_end_of_the_buffer_is_an_error_after_the_whole_ones`; what `db2ReadLog` returns for a too-small buffer is 2.11 |
@@ -58,12 +58,12 @@ has that record yet. Test names are `module::test`; `replay::`, `cli::` and `e2e
 | 2.10 | Non-zero sqlcode in a record's filter data stops with LRI and code; SQL0204N is permanent, others are retried | U | W [A], [J65248] | Partial: row changes with an sqlcode become a `dictionary` gap (`parser`, `replay::a_row_whose_dictionary_is_gone_stops_until_allowed`); in a dropped table they are skipped (`replay::a_dropped_compressed_table_is_skipped_like_any_dropped_table`). Other records with an sqlcode stop (`parser::decompression_failure_is_reported`); no retry split |
 | 2.11 | Buffer too small gives a typed SQL2650N error, never treated as end of log | I | W [505803] | Missing |
 | 2.12 | `SQLU_RLOG_READ_TO_CURRENT` means poll again, not "transactions complete" | I | W [A], [PI41630] | Missing |
-| 2.13 | Archived log missing (SQL1273N / SQL2657N): stop naming position and file; saved position unchanged | I | W [2657], [3286173] | Missing |
+| 2.13 | Archived log missing (SQL1273N / SQL2657N): stop naming position and file; saved position unchanged | I | W [2657], [3286173] | Partial: SQL2657N (`e2e_cdc::a_saved_position_whose_log_is_gone_stops_and_keeps_the_checkpoint`); SQL1273N not produced |
 | 2.14 | Read from an old LRI after several `ARCHIVE LOG` runs succeeds *(unconfirmed that the API fetches archived logs itself)* | I | W [A] | Partial: `e2e_cdc::sql_to_json` restarts after three `ARCHIVE LOG`; the closed files may still be in the active log path |
 | 2.15 | Table without `DATA CAPTURE CHANGES` produces no records with the filter on | I | W [R] | Done: `replay::turning_data_capture_off_stops_until_allowed` |
 | 2.16 | With the filter off, an undocumented record type stops the reader instead of being guessed at | I | W [A] | Missing |
-| 2.17 | Session ends with COMMIT/ROLLBACK after reading, so disconnect doesn't raise SQL0428N | I | W [A] | Missing |
-| 2.18 | Database without LOGARCHMETH1/2 set is refused at startup with a clear message | I | W [A] | Missing |
+| 2.17 | Session ends with COMMIT/ROLLBACK after reading, so disconnect doesn't raise SQL0428N | I | W [A] | Done: `Client` rolls back before disconnecting and warns if either fails (`e2e_cdc::reading_the_log_ends_with_a_clean_disconnect`). On 12.1.6 the disconnect also succeeded without the rollback, so the test cannot fail today |
+| 2.18 | Database without LOGARCHMETH1/2 set is refused at startup with a clear message | I | W [A] | Done: `e2e_cdc::a_database_with_circular_logging_is_refused_at_startup`, on database `NOARCH`, which the test creates |
 
 ## 3. Row changes
 
@@ -128,7 +128,7 @@ has that record yet. Test names are `module::test`; `replay::`, `cli::` and `e2e
 | 5.7 | Corrupt or missing saved position gives a clear error | U | N | Done: `checkpoint::refuses_a_corrupt_or_foreign_checkpoint`, `checkpoint::a_checkpoint_from_another_version_is_refused`, `checkpoint::a_checkpoint_with_a_type_2_position_is_refused` |
 | 5.8 | Stop after a time limit / stop position returns only events in range | I | D `shouldOnlyGetRecordsWithinDuration` | Missing |
 | 5.9 | Resume reads from our own saved position, never from DB-side state | I | W DBZ-2591 | Done: positions come only from `checkpoint` |
-| 5.10 | Saved position whose log was pruned: clear error naming the position, no silent jump forward | I | W DBZ-9470/7765 | Missing |
+| 5.10 | Saved position whose log was pruned: clear error naming the position, no silent jump forward | I | W DBZ-9470/7765 | Done: `e2e_cdc::a_saved_position_whose_log_is_gone_stops_and_keeps_the_checkpoint` |
 | 5.11 | Reported log-retention point is min(saved position, first record of oldest open transaction) | U | W [JR62800] | Partial: `tx_buffer::resume_point_is_the_oldest_open_transaction` |
 
 ## 6. Table filters and names
@@ -155,7 +155,7 @@ has that record yet. Test names are `module::test`; `replay::`, `cli::` and `e2e
 | 7.5 | Add/drop column records (102 / 169) and table structure version (171) refresh the descriptor | I | W [D], DBZ-4990/4878 | Partial: ADD COLUMN captured; drop column (169) and 171 not |
 | 7.6 | `ALTER COLUMN SET DATA TYPE` (113) then rows: decode with the new type. Also with db2json behind the log, so rows from before the ALTER meet the new catalog definition: decode them with the type in force at their LRI, from the schema history (7.10); until it exists, stop or flag, never decode them with the new type | I | W [D] | Partial: rows after the ALTER (`replay::rows_written_after_a_column_type_change_decode_with_the_new_type`); rows from before it need 7.10 |
 | 7.7 | ALTER on an excluded table, later included: decoding still correct. Rows logged before the ALTER and read after the table is included must be decoded with the definition from the schema history (7.10), not the new one | I | W DBZ-6070 | Missing |
-| 7.8 | `ALTER TABLE ... DATA CAPTURE NONE` (124, propagation bit cleared): stop with an error. Reported as only logging a warning and reading on: confirm the stop holds live, that the warning appears only when `IGNORE_GAPS` allows the gap, and cover a table that already has `DATA CAPTURE NONE` at start (2.2) | I | W [D] | Partial: `replay::turning_data_capture_off_stops_until_allowed`, `parser::turning_data_capture_off_is_noticed`; no live test, no start-up check |
+| 7.8 | `ALTER TABLE ... DATA CAPTURE NONE` (124, propagation bit cleared): stop with an error. Reported as only logging a warning and reading on: confirm the stop holds live, that the warning appears only when `IGNORE_GAPS` allows the gap, and cover a table that already has `DATA CAPTURE NONE` at start (2.2) | I | W [D] | Partial: `replay::turning_data_capture_off_stops_until_allowed`, `parser::turning_data_capture_off_is_noticed`; startup check through 2.2; no live test of the ALTER |
 | 7.9 | `ALTER TABLE ... VALUE COMPRESSION` mid-stream (124 bit 0x10): rows before and after decode, in both orders: caught up, and behind the log so old-format rows are read while the catalog already says VALUE COMPRESSION | I | W [D] | Missing |
 | 7.10 | Schema history: keep a history of each table's layout, keyed by table and log position, built from DDL records (102, 113, 169, 171, DOM 4/101) and catalog snapshots taken when they are met. Decode each row with the layout in force at its LRI. Behind the log, `DROP COLUMN` (+ `REORG`), `SET DATA TYPE` and drop-and-recreate all decode correctly. Today definitions come only from the live catalog: behind the log `DROP COLUMN` must stop naming the table and column, and `DROP TABLE` changes are skipped with a warning (see 6.8) | I | N, D `SchemaHistoryTopicIT` | Partial: drop table in `pipeline::changes_to_a_table_that_no_longer_exists_are_skipped`; no history |
 | 7.11 | A change that keeps the table's physical layout (e.g. `SET DATA TYPE` between same-width types, column rename, drop and recreate with the same shape) while behind the log decodes with the definition in force at the row's LRI, through the schema history (7.10). Until then such rows may decode wrongly, breaking "never emit a value you are not sure of" | I | N | Missing |

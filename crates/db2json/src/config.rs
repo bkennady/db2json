@@ -372,6 +372,7 @@ mod tests {
 
     #[test]
     fn exclude_tables_comes_from_a_flag_or_the_file() {
+        use crate::decode::{CatalogTable, DataCapture};
         #[derive(clap::Parser)]
         struct Cli {
             #[command(flatten)]
@@ -384,13 +385,17 @@ mod tests {
         ])
         .unwrap()
         .settings;
-        let tables = [("APP", "ORDERS"), ("APP", "AUDIT"), ("APP", "LOG")];
+        let tables = ["ORDERS", "AUDIT", "LOG"].map(|name| CatalogTable {
+            schema: "APP".into(),
+            name: name.into(),
+            data_capture: DataCapture::Changes,
+        });
         let accepted = |settings: &Settings| {
             let filter = settings.table_filter().unwrap();
             tables
                 .iter()
-                .filter(|t| filter.report([**t]).accepts_any)
-                .map(|(_, t)| *t)
+                .filter(|t| filter.report(std::slice::from_ref(t)).accepts_any)
+                .map(|t| t.name.as_str())
                 .collect::<Vec<_>>()
         };
         assert_eq!(accepted(&flag), ["ORDERS"]);

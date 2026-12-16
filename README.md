@@ -92,7 +92,14 @@ differ in it.
 
 At startup db2json warns about each pattern in `TABLES` or `EXCLUDE_TABLES` that matches no
 table, and when the two leave no table to emit. It still starts, since the table may be
-created later.
+created later. It stops if a table they let through has `DATA CAPTURE NONE`, since that
+table's changes cannot be read: turn capture on, or add the table to `EXCLUDE_TABLES`. With
+no `TABLES`, that covers every table outside Db2's own `SYS*` schemas.
+
+On first start db2json reads the log once at the start position before saving it, so a
+`START_FROM` that Db2 cannot read stops db2json without being saved. A saved position whose
+log file has been deleted stops db2json naming the file, and the checkpoint stays where it
+was.
 
 **HTTP** batches are POSTed as `application/x-ndjson`. Any 2xx accepts the whole batch.
 Network errors, 408, 429 and 5xx are retried with backoff. Anything else, including a
