@@ -1,15 +1,18 @@
 //! Turns a committed transaction into change events.
 
 use std::collections::HashMap;
+use std::fmt;
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::event::{ChangeEvent, Metadata, Operation};
+use crate::gaps::{DataGap, IgnoredGaps};
 use crate::lri::Lri;
 use crate::parser::dms_row::{self, Row, RowError};
 use crate::parser::{Rid, TableId};
 use crate::schema::{Catalog, SchemaCache, TableSchema};
+use crate::topology::Topology;
 use crate::tx_buffer::{Entry, Op, OwnedImage, Transaction};
 
 /// What to do with a row that cannot be decoded.
@@ -23,33 +26,104 @@ pub enum OnDecodeError {
     Skip,
 }
 
-/// Which tables to emit. Empty means all of them.
+/// Which tables to emit: those the include patterns match (every table if there
+/// are none), less those the exclude patterns match.
 #[derive(Debug, Clone, Default)]
-pub struct TableFilter(Vec<(String, String)>);
+pub struct TableFilter {
+    include: Vec<Pattern>,
+    exclude: Vec<Pattern>,
+}
 
-impl TableFilter {
-    /// Parses `SCHEMA.TABLE` or `SCHEMA.*` patterns.
-    pub fn parse<S: AsRef<str>>(patterns: &[S]) -> anyhow::Result<Self> {
+/// `SCHEMA.TABLE`, or `SCHEMA.*` for a whole schema. Names are compared exactly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Pattern {
+    schema: String,
+    table: String,
+}
+
+impl Pattern {
+    fn parse(text: &str) -> anyhow::Result<Self> {
+        let (schema, table) = text
+            .trim()
+            .split_once('.')
+            .with_context(|| format!("table {text:?} is not SCHEMA.TABLE"))?;
+        Ok(Self {
+            schema: schema.to_string(),
+            table: table.to_string(),
+        })
+    }
+
+    /// Empty entries are skipped, so that `TABLES=` with nothing after it means
+    /// the same as leaving it unset.
+    fn parse_all<S: AsRef<str>>(patterns: &[S]) -> anyhow::Result<Vec<Self>> {
         patterns
             .iter()
-            .map(|p| {
-                let (schema, table) = p
-                    .as_ref()
-                    .trim()
-                    .split_once('.')
-                    .with_context(|| format!("table {:?} is not SCHEMA.TABLE", p.as_ref()))?;
-                Ok((schema.to_string(), table.to_string()))
-            })
-            .collect::<anyhow::Result<_>>()
-            .map(Self)
+            .map(AsRef::as_ref)
+            .filter(|p| !p.trim().is_empty())
+            .map(Self::parse)
+            .collect()
+    }
+
+    fn matches(&self, schema: &str, table: &str) -> bool {
+        self.schema == schema && (self.table == "*" || self.table == table)
+    }
+}
+
+impl fmt::Display for Pattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.schema, self.table)
+    }
+}
+
+/// How a filter compares with the tables that exist.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FilterReport {
+    /// Patterns, include or exclude, that match no table.
+    pub unmatched: Vec<String>,
+    /// Whether any table would be emitted.
+    pub accepts_any: bool,
+}
+
+impl TableFilter {
+    /// Parses include patterns, `SCHEMA.TABLE` or `SCHEMA.*`.
+    pub fn parse<S: AsRef<str>>(patterns: &[S]) -> anyhow::Result<Self> {
+        Ok(Self {
+            include: Pattern::parse_all(patterns)?,
+            exclude: Vec::new(),
+        })
+    }
+
+    /// Leaves out the tables these patterns match, even if an include pattern
+    /// matches them too.
+    pub fn excluding<S: AsRef<str>>(mut self, patterns: &[S]) -> anyhow::Result<Self> {
+        self.exclude = Pattern::parse_all(patterns)?;
+        Ok(self)
     }
 
     fn accepts(&self, table: &TableSchema) -> bool {
-        self.0.is_empty()
-            || self
-                .0
-                .iter()
-                .any(|(s, t)| *s == table.schema && (t == "*" || *t == table.name))
+        self.accepts_name(&table.schema, &table.name)
+    }
+
+    fn accepts_name(&self, schema: &str, table: &str) -> bool {
+        (self.include.is_empty() || self.include.iter().any(|p| p.matches(schema, table)))
+            && !self.exclude.iter().any(|p| p.matches(schema, table))
+    }
+
+    /// Compares the filter with `tables`, as `(schema, table)`, so that a typo in a
+    /// pattern can be reported instead of silently emitting nothing.
+    pub fn report<'a>(&self, tables: impl IntoIterator<Item = (&'a str, &'a str)>) -> FilterReport {
+        let tables: Vec<_> = tables.into_iter().collect();
+        let unmatched = self
+            .include
+            .iter()
+            .chain(&self.exclude)
+            .filter(|p| !tables.iter().any(|(s, t)| p.matches(s, t)))
+            .map(Pattern::to_string)
+            .collect();
+        FilterReport {
+            unmatched,
+            accepts_any: tables.iter().any(|(s, t)| self.accepts_name(s, t)),
+        }
     }
 }
 
@@ -57,7 +131,11 @@ pub struct Decoder {
     pub database: String,
     pub filter: TableFilter,
     pub on_error: OnDecodeError,
+    /// Gaps to log and carry on past, instead of stopping.
+    pub ignore_gaps: IgnoredGaps,
     pub schemas: SchemaCache,
+    /// On pureScale, events name their log stream.
+    pub topology: Topology,
 }
 
 /// Rows that moved, waiting for the record about their home slot. Db2 logs the
@@ -125,9 +203,11 @@ impl Moved {
                 ..
             } => bail!(unknown_row(kind, format)),
             Op::Truncate => Some((Operation::Truncate, None, None)),
+            // `Decoder::decode` deals with these before getting here.
             Op::Insert { new: Internal, .. }
             | Op::Delete { old: Internal, .. }
-            | Op::TableAltered => None,
+            | Op::TableAltered
+            | Op::Gap(_) => None,
         })
     }
 
@@ -153,10 +233,17 @@ impl Decoder {
         catalog: &mut dyn Catalog,
         emit: &mut dyn FnMut(ChangeEvent) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        let tx_id = tx.tid.to_string();
-        let commit_ts = chrono::DateTime::from_timestamp(tx.commit_time.into(), 0)
-            .expect("every u32 is a valid timestamp")
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let info = TxInfo {
+            tx_id: tx.tid.to_string(),
+            log_stream: match self.topology {
+                Topology::SingleMember => None,
+                Topology::PureScale => Some(tx.stream.0),
+            },
+            commit_ts: chrono::DateTime::from_timestamp(tx.commit_time.into(), 0)
+                .expect("every u32 is a valid timestamp")
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            commit_lri: tx.commit_lri,
+        };
         let mut moved = Moved::default();
         let mut tx_seq = 0;
 
@@ -167,9 +254,19 @@ impl Decoder {
                 continue;
             }
             // Checked first, so that a table we do not emit can never stop us.
-            match self.schemas.get(table, catalog)? {
-                Some(schema) if self.filter.accepts(schema) => {}
+            let schema = match self.schemas.get(table, catalog)? {
+                Some(schema) if self.filter.accepts(schema) => schema,
                 _ => continue,
+            };
+            if let Op::Gap(kind) = op {
+                // Not a decoding error, so ON_DECODE_ERROR=skip does not cover it.
+                self.ignore_gaps.check(DataGap {
+                    kind,
+                    schema: schema.schema.clone(),
+                    table: schema.name.clone(),
+                    lri,
+                })?;
+                continue;
             }
             let decoded = moved
                 .resolve(table, op)
@@ -178,12 +275,12 @@ impl Decoder {
                 Ok(Some(parts)) => parts,
                 Ok(None) => continue,
                 Err(e) if self.on_error == OnDecodeError::Skip => {
-                    tracing::error!(%lri, tx_id, error = format!("{e:#}"), "dropping a change");
+                    tracing::error!(%lri, tx_id = info.tx_id, error = format!("{e:#}"), "dropping a change");
                     continue;
                 }
                 Err(e) => return Err(e.context(format!("decoding the change at LRI {lri}"))),
             };
-            emit(self.event(event, &tx_id, tx_seq, lri, &commit_ts))?;
+            emit(self.event(event, &info, tx_seq, lri))?;
             tx_seq += 1;
         }
         Ok(())
@@ -229,14 +326,7 @@ impl Decoder {
         }
     }
 
-    fn event(
-        &self,
-        change: DecodedChange,
-        tx_id: &str,
-        tx_seq: u64,
-        lri: Lri,
-        commit_ts: &str,
-    ) -> ChangeEvent {
+    fn event(&self, change: DecodedChange, info: &TxInfo, tx_seq: u64, lri: Lri) -> ChangeEvent {
         let mut unavailable_columns = Vec::new();
         for row in [&change.before, &change.after].into_iter().flatten() {
             for name in &row.unavailable {
@@ -252,16 +342,27 @@ impl Decoder {
                 schema: change.schema,
                 table: change.table,
                 operation: change.operation,
-                tx_id: tx_id.into(),
+                tx_id: info.tx_id.clone(),
+                log_stream: info.log_stream,
                 tx_seq,
                 lri,
-                commit_ts: commit_ts.into(),
+                commit_ts: info.commit_ts.clone(),
+                commit_lri: Some(info.commit_lri),
+                source_version: Some(env!("CARGO_PKG_VERSION").into()),
                 unavailable_columns,
             },
             before: change.before.map(|r| r.values),
             after: change.after.map(|r| r.values),
         }
     }
+}
+
+/// What every event of one transaction shares.
+struct TxInfo {
+    tx_id: String,
+    log_stream: Option<u16>,
+    commit_ts: String,
+    commit_lri: Lri,
 }
 
 struct DecodedChange {
@@ -321,5 +422,81 @@ mod tests {
         assert!(filter.accepts(&table("B", "ORDERS")));
         assert!(!filter.accepts(&table("B", "X")));
         assert!(TableFilter::parse(&["ORDERS"]).is_err());
+    }
+
+    #[test]
+    fn excluded_tables_are_left_out_even_when_included() {
+        let table = |s: &str, t: &str| TableSchema {
+            schema: s.into(),
+            name: t.into(),
+            columns: vec![],
+        };
+        let filter = TableFilter::parse(&["A.*"])
+            .unwrap()
+            .excluding(&["A.AUDIT", ""])
+            .unwrap();
+        assert!(filter.accepts(&table("A", "ORDERS")));
+        assert!(!filter.accepts(&table("A", "AUDIT")));
+        assert!(!filter.accepts(&table("B", "ORDERS")));
+        // With no include patterns, every table but the excluded ones.
+        let filter = TableFilter::default().excluding(&["A.*"]).unwrap();
+        assert!(filter.accepts(&table("B", "ORDERS")));
+        assert!(!filter.accepts(&table("A", "ORDERS")));
+        assert!(TableFilter::default().excluding(&["AUDIT"]).is_err());
+    }
+
+    #[test]
+    fn patterns_that_match_no_table_are_reported() {
+        let tables = [("APP", "ORDERS"), ("APP", "AUDIT"), ("Lower", "t")];
+        let report = |include: &[&str], exclude: &[&str]| {
+            TableFilter::parse(include)
+                .unwrap()
+                .excluding(exclude)
+                .unwrap()
+                .report(tables)
+        };
+        assert_eq!(
+            report(&["APP.*", "Lower.t"], &["APP.AUDIT"]),
+            FilterReport {
+                unmatched: vec![],
+                accepts_any: true
+            }
+        );
+        // Names are exact, so a pattern in the wrong case matches nothing.
+        assert_eq!(
+            report(&["APP.ORDRES", "LOWER.T"], &["APP.NOPE"]),
+            FilterReport {
+                unmatched: vec!["APP.ORDRES".into(), "LOWER.T".into(), "APP.NOPE".into()],
+                accepts_any: false
+            }
+        );
+        // Every pattern matches, but everything included is also excluded.
+        assert_eq!(
+            report(&["APP.AUDIT"], &["APP.*"]),
+            FilterReport {
+                unmatched: vec![],
+                accepts_any: false
+            }
+        );
+        assert!(report(&[], &[]).accepts_any);
+    }
+
+    #[test]
+    fn an_empty_filter_setting_emits_every_table() {
+        // As from TABLES= in a compose file or a shell.
+        let any = TableSchema {
+            schema: "A".into(),
+            name: "X".into(),
+            columns: vec![],
+        };
+        for empty in [&[""][..], &["", " "], &[]] {
+            assert!(
+                TableFilter::parse(empty).unwrap().accepts(&any),
+                "{empty:?}"
+            );
+        }
+        // An empty entry beside real ones is ignored, not a match for everything.
+        let filter = TableFilter::parse(&["B.ORDERS", ""]).unwrap();
+        assert!(!filter.accepts(&any));
     }
 }

@@ -9,7 +9,9 @@ const COMPENSATION_LEN: usize = 56;
 const PROPAGATABLE_COMPENSATION_LEN: usize = 64;
 const FLAG_PROPAGATABLE: u16 = 0x0002;
 
-/// Transaction identifier, unique among in-flight transactions.
+/// Transaction identifier, unique among a log stream's in-flight transactions.
+/// On pureScale each member writes its own stream, and IBM does not say whether
+/// TIDs are unique across them, so a transaction is known by stream and TID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Tid(pub [u8; 6]);
 
@@ -17,6 +19,18 @@ impl fmt::Display for Tid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("0000")?;
         self.0.iter().try_for_each(|b| write!(f, "{b:02X}"))
+    }
+}
+
+/// The log stream a record belongs to: on pureScale, the member that wrote it.
+/// It is part1 of the type 2 LRI in the record's prefix, not the header field
+/// at offset 38, which IBM leaves unset on most records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LogStream(pub u16);
+
+impl fmt::Display for LogStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
     }
 }
 
@@ -83,5 +97,41 @@ impl Header {
             tid: Tid(tid),
             body,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(kind: u16, flags: u16, len: u32) -> Vec<u8> {
+        let mut out = len.to_le_bytes().to_vec();
+        out.extend(kind.to_le_bytes());
+        out.extend(flags.to_le_bytes());
+        out.resize(64, 0);
+        out
+    }
+
+    #[test]
+    fn the_body_starts_after_a_header_sized_by_type_and_flags() {
+        for (kind, flags, body) in [
+            (0x4E, 0, 40),
+            (0x4E, FLAG_PROPAGATABLE, 40),
+            (0x84, 0, 40),
+            (0x43, 0, 56),
+            (0x43, FLAG_PROPAGATABLE, 64),
+        ] {
+            let parsed = Header::parse(&header(kind, flags, 64)).unwrap();
+            assert_eq!(parsed.body, body, "type {kind:#06x}, flags {flags:#06x}");
+        }
+    }
+
+    #[test]
+    fn a_record_shorter_than_its_header_is_malformed() {
+        let result = Header::parse(&header(0x43, FLAG_PROPAGATABLE, 56));
+        assert!(
+            matches!(result, Err(ParseError::Malformed(_))),
+            "{result:?}"
+        );
     }
 }

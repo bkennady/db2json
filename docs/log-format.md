@@ -108,6 +108,12 @@ so far made Db2 12.1 write them.
 **Observed:** in function 124, the 8 bytes at offset 6 say which attributes changed and the
 8 at 14 hold their new values. Bit 0 of each is `DATA CAPTURE CHANGES`.
 
+**Observed** (`tests/fixtures/db2-12.1-keys`): an update that moves a row to another range
+partition is a 161 against the old partition's object and a 162 against the new one's, in the
+same transaction, with no 163. A primary-key update is an ordinary 163. A delete that cascades
+logs the parent's 161 first, then a 161 for each `ON DELETE CASCADE` child and a 163 for each
+`ON DELETE SET NULL` child, all under the deleting transaction's TID.
+
 **Observed:** the length field at offset 8 is the *compressed* length when row compression
 is on, although the row that follows is already expanded. Use the length in the row itself.
 
@@ -179,9 +185,9 @@ offset means the data is one attribute byte: `0x01` for null, `0x80` for the typ
 | Integers, `REAL`, `DOUBLE` | Little-endian |
 | `DECIMAL(p,s)` | Packed, p/2 + 1 bytes, sign in the last nibble (`B` and `D` are negative) |
 | `DECFLOAT` | IEEE 754 with densely packed digits, little-endian |
-| `DATE`, `TIME`, `TIMESTAMP(s)` | Packed digits without a sign; 4, 3 and 7 + ⌈s/2⌉ bytes |
+| `DATE`, `TIME`, `TIMESTAMP(s)` | Packed digits without a sign; 4, 3 and 7 + ⌈s/2⌉ bytes (observed for s = 0, 1, 3, 6, 7, 9, 11, 12) |
 | `BOOLEAN` | 1 byte |
-| `GRAPHIC`, `VARGRAPHIC`, `DBCLOB` | UTF-16 **big-endian (observed)** |
+| `GRAPHIC`, `VARGRAPHIC`, `DBCLOB` | UTF-16 **big-endian (observed)**; characters outside the BMP are surrogate pairs, two code units of the column's length |
 | `LONG VARCHAR`, `LONG VARGRAPHIC` | **Observed:** a variable-length slot pointing at a descriptor, never the value |
 | `CHAR(n CODEUNITS32)`, `GRAPHIC(n CODEUNITS32)` | **Observed:** 4 bytes reserved per character, padded with blanks |
 | LOB | `0x69` and 3 more bytes, then inline data; `0x80` alone for empty; otherwise a descriptor of where it is stored |

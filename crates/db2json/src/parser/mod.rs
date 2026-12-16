@@ -7,8 +7,9 @@ pub mod cursor;
 pub mod dms_row;
 pub mod header;
 
-pub use header::{Header, RecordType, Tid};
+pub use header::{Header, LogStream, RecordType, Tid};
 
+use crate::gaps::GapKind;
 use crate::lri::Lri;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -101,16 +102,18 @@ pub enum Body<'a> {
     Truncate(TableId),
     /// The table's definition may have changed.
     TableAltered(TableId),
-    /// Changes to this table stop being logged until the transaction ends.
-    NotLogged(TableId),
-    /// `DATA CAPTURE NONE`: later changes to this table are not logged for us.
-    CaptureDisabled(TableId),
+    /// Changes to this table were, or will be, made without logging them.
+    Gap {
+        table: TableId,
+        kind: GapKind,
+    },
     Ignored,
 }
 
 #[derive(Debug, Clone)]
 pub struct LogRecord<'a> {
     pub lri: Lri,
+    pub stream: LogStream,
     pub tid: Tid,
     pub body: Body<'a>,
 }
@@ -150,30 +153,106 @@ fn parse_one(buf: &[u8]) -> Result<(LogRecord<'_>, &[u8]), ParseError> {
         )));
     }
     let lri = Lri::new(cursor::u64(buf, 8)?, cursor::u64(buf, 16)?);
+    let stream = log_stream(buf)?;
     let sqlcode = cursor::i32(buf, 52)?;
-    if sqlcode != 0 {
-        return Err(ParseError::Decompression(sqlcode));
-    }
     let record = cursor::rest(buf, FILTER_DATA_LEN)?;
     let header = Header::parse(record)?;
     let body = cursor::bytes(record, header.body, header.len - header.body)?;
     let body = match header.kind {
+        _ if sqlcode != 0 => unexpanded(header.kind, body, sqlcode)?,
         RecordType::Commit => Body::Commit {
             time: cursor::u32(body, 0)?,
         },
         RecordType::Abort => Body::Abort,
         RecordType::Normal => parse_normal(body)?,
         RecordType::Compensation => parse_compensation(body)?,
+        RecordType::Other(LOAD_START) => parse_load(body)?,
+        RecordType::Other(TABLE_DESCRIPTOR) => parse_table_descriptor(body)?,
         RecordType::Other(_) => Body::Ignored,
     };
     Ok((
         LogRecord {
             lri,
+            stream,
             tid: header.tid,
             body,
         },
         cursor::rest(record, header.len)?,
     ))
+}
+
+/// The log stream, from the type 2 LRI (log stream, LSO) at offset 24 of the
+/// prefix. **Observed** to be 0 on every record from a single-member Db2.
+fn log_stream(prefix: &[u8]) -> Result<LogStream, ParseError> {
+    let lri_type = cursor::u64(prefix, 24)?;
+    if lri_type != 2 {
+        return Err(ParseError::Malformed(format!(
+            "expected a type 2 LRI after the type 1, got type {lri_type}"
+        )));
+    }
+    let stream = cursor::u64(prefix, 32)?;
+    u16::try_from(stream)
+        .map(LogStream)
+        .map_err(|_| ParseError::Malformed(format!("log stream {stream} is out of range")))
+}
+
+/// A record Db2 could not expand. **Observed** on Db2 12.1: after two `REORG ...
+/// RESETDICTIONARY`, a row change compressed with the first dictionary comes back
+/// with sqlcode -204 and the bytes still compressed. The log manager and DMS
+/// headers are intact, so the table and the record's length are known, but the row
+/// images are not, nor their lengths. Any other record with an sqlcode is an error.
+fn unexpanded(kind: RecordType, body: &[u8], sqlcode: i32) -> Result<Body<'_>, ParseError> {
+    let row_change = |body: &[u8]| -> Result<bool, ParseError> {
+        Ok(cursor::u8(body, 0)? == DMS && matches!(cursor::u8(body, 1)?, 161..=165 | 167))
+    };
+    if kind == RecordType::Normal && row_change(body)? {
+        Ok(Body::Gap {
+            table: table_id(body, 2)?,
+            kind: GapKind::Dictionary,
+        })
+    } else {
+        Err(ParseError::Decompression(sqlcode))
+    }
+}
+
+/// Utility manager record written when `LOAD` starts. **Observed** on Db2 12.1.
+const LOAD_START: u16 = 0x004A;
+/// Carries a new table's descriptor, among other things. **Observed** on Db2 12.1.
+const TABLE_DESCRIPTOR: u16 = 0x0052;
+
+/// `LOAD` writes its rows without logging them. The body starts with an ASCII tag,
+/// then the table. One load writes `LD01`, then `LD02` in a later transaction;
+/// only the first is reported, so that one load is one gap. A tag not yet seen
+/// in a capture, such as one LOAD RESTART might write, is an error.
+fn parse_load(body: &[u8]) -> Result<Body<'_>, ParseError> {
+    match cursor::bytes(body, 0, 4)? {
+        b"LD01" => Ok(Body::Gap {
+            table: table_id(body, 4)?,
+            kind: GapKind::Load,
+        }),
+        b"LD02" => Ok(Body::Ignored),
+        tag => Err(ParseError::Malformed(format!(
+            "load record with unknown tag {tag:02x?}"
+        ))),
+    }
+}
+
+/// A table created `NOT LOGGED INITIALLY`: rows inserted in the transaction that
+/// created it are not logged, and nothing else in the log says so.
+fn parse_table_descriptor(body: &[u8]) -> Result<Body<'_>, ParseError> {
+    const CREATE: u8 = 128;
+    const NOT_LOGGED_INITIALLY: u8 = 0x20;
+    if (cursor::u8(body, 0)?, cursor::u8(body, 1)?) != (DMS, CREATE) {
+        return Ok(Body::Ignored);
+    }
+    Ok(if cursor::u8(body, 22)? & NOT_LOGGED_INITIALLY != 0 {
+        Body::Gap {
+            table: table_id(body, 2)?,
+            kind: GapKind::NotLogged,
+        }
+    } else {
+        Body::Ignored
+    })
 }
 
 /// Data Manager component IDs.
@@ -202,7 +281,10 @@ fn parse_normal(body: &[u8]) -> Result<Body<'_>, ParseError> {
             let is_table_data = cursor::u8(body, 10)? == 0;
             Ok(match function {
                 11 if is_table_data => Body::Truncate(table),
-                12 => Body::NotLogged(table),
+                12 => Body::Gap {
+                    table,
+                    kind: GapKind::NotLogged,
+                },
                 // Drop, reorg and create table.
                 4 | 35 | 101 => Body::TableAltered(table),
                 _ => Body::Ignored,
@@ -274,7 +356,10 @@ fn parse_dms(function: u8, body: &[u8]) -> Result<Body<'_>, ParseError> {
             let (changed, values) = (cursor::u64(body, 6)?, cursor::u64(body, 14)?);
             let disabled = changed & PROPAGATION != 0 && values & PROPAGATION == 0;
             Ok(if disabled {
-                Body::CaptureDisabled(table)
+                Body::Gap {
+                    table,
+                    kind: GapKind::CaptureDisabled,
+                }
             } else {
                 Body::Ignored
             })
@@ -343,9 +428,14 @@ pub(crate) mod testing {
     //! Builds log records byte by byte, for cases no capture covers.
 
     pub fn record(kind: u16, tid: u8, lsn: u64, body: &[u8]) -> Vec<u8> {
+        record_on(0, kind, tid, lsn, body)
+    }
+
+    /// A record in log stream `stream`, as a pureScale member would write it.
+    pub fn record_on(stream: u16, kind: u16, tid: u8, lsn: u64, body: &[u8]) -> Vec<u8> {
         let header_len = if kind == 0x43 { 64 } else { 40 };
         let mut out = Vec::new();
-        for part in [1, 1, lsn, 2, 0, lsn] {
+        for part in [1, 1, lsn, 2, stream.into(), lsn] {
             out.extend(u64::to_le_bytes(part));
         }
         let len = (header_len + body.len()) as u32;
@@ -379,8 +469,34 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{dms, record, row};
+    use super::testing::{dms, record, record_on, row};
     use super::*;
+
+    #[test]
+    fn the_log_stream_comes_from_the_type_2_lri() {
+        let buf = record_on(3, 0x84, 1, 10, &[0; 8]);
+        let parsed = records(&buf).next().unwrap().unwrap();
+        assert_eq!(parsed.stream, LogStream(3));
+        assert_eq!(parsed.lri, Lri::new(1, 10));
+    }
+
+    #[test]
+    fn a_prefix_without_a_type_2_lri_is_malformed() {
+        let mut buf = record(0x84, 1, 10, &[0; 8]);
+        buf[24] = 1;
+        let error = records(&buf).next().unwrap().unwrap_err();
+        assert!(
+            matches!(&error, ParseError::Malformed(m) if m.contains("type 2 LRI")),
+            "{error:?}"
+        );
+        let mut buf = record(0x84, 1, 10, &[0; 8]);
+        buf[32..40].copy_from_slice(&70_000u64.to_le_bytes());
+        let error = records(&buf).next().unwrap().unwrap_err();
+        assert!(
+            matches!(&error, ParseError::Malformed(m) if m.contains("out of range")),
+            "{error:?}"
+        );
+    }
 
     const TABLE: TableId = TableId {
         tablespace: 2,
@@ -447,7 +563,11 @@ mod tests {
             tablespace: 2,
             object: 4,
         };
-        for (value, expected) in [(0, Body::CaptureDisabled(table)), (1, Body::Ignored)] {
+        let disabled = Body::Gap {
+            table,
+            kind: GapKind::CaptureDisabled,
+        };
+        for (value, expected) in [(0, disabled), (1, Body::Ignored)] {
             // As captured: DATA CAPTURE is bit 0 of what changed, then of its new value.
             let mut body = vec![1, 124, 2, 0, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0];
             body.extend([value, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -470,6 +590,70 @@ mod tests {
             };
             assert_eq!(new == Image::Internal, internal, "{format:#04x}");
         }
+    }
+
+    #[test]
+    fn a_commit_without_its_time_is_an_error() {
+        // The commit time is never made up: a body too short to hold it fails.
+        assert!(
+            records(&record(0x84, 1, 10, &[1, 0, 0, 0]))
+                .next()
+                .unwrap()
+                .is_ok()
+        );
+        assert!(matches!(
+            records(&record(0x84, 1, 10, &[1, 0, 0])).next().unwrap(),
+            Err(ParseError::Truncated { wanted: 4, .. })
+        ));
+    }
+
+    #[test]
+    fn a_load_record_with_an_unknown_tag_is_malformed() {
+        // Captured LOAD records start with LD01 or LD02. Anything else is a
+        // record we have not seen, and guessing could hide a gap.
+        let parse = |tag: &[u8]| {
+            let mut body = tag.to_vec();
+            body.extend([4, 0, 28, 0]);
+            let buf = record(0x4A, 1, 10, &body);
+            match records(&buf).next().unwrap()?.body {
+                Body::Gap { table, kind } => Ok(Some((table, kind))),
+                Body::Ignored => Ok(None),
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        let table = TableId {
+            tablespace: 4,
+            object: 28,
+        };
+        assert_eq!(parse(b"LD01"), Ok(Some((table, GapKind::Load))));
+        assert_eq!(parse(b"LD02"), Ok(None));
+        assert!(matches!(parse(b"LD03"), Err(ParseError::Malformed(_))));
+    }
+
+    #[test]
+    fn a_row_db2_could_not_expand_is_a_gap_and_reading_goes_on() {
+        // A DMS insert into table 4.33 whose image is still compressed.
+        let mut body = vec![1, 162, 4, 0, 33, 0];
+        body.resize(20, 0);
+        body.extend([0x81, 0, 0x32, 0, 0x0a, 0x1e]);
+        let mut buf = record(0x4E, 1, 10, &body);
+        buf[52..56].copy_from_slice(&i32::to_le_bytes(-204));
+        buf.extend(record(0x84, 1, 11, &[0; 8]));
+        let bodies: Vec<_> = records(&buf).map(|r| r.unwrap().body).collect();
+        let table = TableId {
+            tablespace: 4,
+            object: 33,
+        };
+        assert_eq!(
+            bodies,
+            [
+                Body::Gap {
+                    table,
+                    kind: GapKind::Dictionary
+                },
+                Body::Commit { time: 0 }
+            ]
+        );
     }
 
     #[test]

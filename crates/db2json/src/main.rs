@@ -45,7 +45,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!("{e:#}");
-            ExitCode::FAILURE
+            ExitCode::from(db2json::gaps::exit_status(&e))
         }
     }
 }
@@ -58,7 +58,8 @@ fn start(cli: Cli) -> anyhow::Result<()> {
     match cli.command.unwrap_or(Command::Run) {
         Command::Replay { dir } => {
             let on_error = settings.on_decode_error.unwrap_or_default();
-            replay::replay(&dir, settings.table_filter()?, on_error, &mut |event| {
+            let (filter, gaps) = (settings.table_filter()?, settings.ignore_gaps()?);
+            replay::replay(&dir, filter, on_error, gaps, &mut |event| {
                 let line = to_ndjson(&[event]).context("serializing an event")?;
                 std::io::stdout()
                     .write_all(&line)
@@ -87,11 +88,12 @@ mod live {
     use db2json::checkpoint::{CheckpointStore, Position};
     use db2json::client::Client;
     use db2json::config::{Settings, SinkConfig, StartFrom};
-    use db2json::decode::Decoder;
+    use db2json::decode::{Decoder, TableFilter};
     use db2json::lri::Lri;
     use db2json::pipeline;
     use db2json::schema::SchemaCache;
     use db2json::sink::{EventSink, HttpSink, Shutdown, StdoutSink};
+    use db2json::topology::Topology;
     use tokio::runtime::Runtime;
     use tokio::signal::unix::{SignalKind, signal};
     use tokio::sync::watch;
@@ -117,17 +119,64 @@ mod live {
         })
     }
 
+    /// Refuses pureScale unless the user opted in: it has never been run on a
+    /// cluster, and IBM's documentation alone has been wrong before.
+    fn topology(settings: &Settings, client: &mut Client) -> anyhow::Result<Topology> {
+        if !client.is_purescale()? {
+            return Ok(Topology::SingleMember);
+        }
+        anyhow::ensure!(
+            settings.allow_purescale.unwrap_or(false),
+            "this database is pureScale, which db2json has not been tested on; set \
+             ALLOW_PURESCALE=true to read it anyway"
+        );
+        tracing::warn!(
+            "reading a pureScale database: experimental; db2json stops if the merged log \
+             breaks what it relies on"
+        );
+        Ok(Topology::PureScale)
+    }
+
+    /// Warns about patterns that match no table: a typo or a name in the wrong
+    /// case would otherwise emit nothing, silently. Not an error, because the
+    /// table may be created later.
+    fn check_filter(filter: &TableFilter, client: &mut Client) -> anyhow::Result<()> {
+        let tables = client.tables()?;
+        let report = filter.report(tables.iter().map(|(s, t)| (s.as_str(), t.as_str())));
+        for pattern in &report.unmatched {
+            tracing::warn!(
+                pattern,
+                "no table matches this pattern in TABLES or EXCLUDE_TABLES; names are case-sensitive"
+            );
+        }
+        if !report.accepts_any {
+            tracing::warn!(
+                "TABLES and EXCLUDE_TABLES leave no existing table to emit; only tables created \
+                 later will be"
+            );
+        }
+        Ok(())
+    }
+
     pub fn capture(settings: &Settings, dir: &Path) -> anyhow::Result<()> {
         let mut client = connect(settings)?;
+        // Captures are how pureScale support gets confirmed, so no opt-in is needed.
+        let purescale = client.is_purescale()?;
+        if purescale {
+            tracing::warn!("capturing from a pureScale database");
+        }
         let from = first_position(settings, &mut client)?;
-        client.capture(from, dir)
+        client.capture(from, dir, purescale)
     }
 
     pub fn run(settings: &Settings) -> anyhow::Result<()> {
         // Report bad settings before connecting.
         let (options, sink) = (settings.pipeline()?, settings.sink()?);
         let filter = settings.table_filter()?;
+        let ignore_gaps = settings.ignore_gaps()?;
         let mut client = connect(settings)?;
+        let topology = topology(settings, &mut client)?;
+        check_filter(&filter, &mut client)?;
 
         let checkpoints = CheckpointStore::new(settings.checkpoint_path(), client.database());
         let start = match checkpoints.load()? {
@@ -153,7 +202,9 @@ mod live {
             database: client.database().to_string(),
             filter,
             on_error: settings.on_decode_error.unwrap_or_default(),
+            ignore_gaps,
             schemas: SchemaCache::default(),
+            topology,
         };
 
         let runtime = Runtime::new().context("starting the async runtime")?;

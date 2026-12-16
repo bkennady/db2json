@@ -1,0 +1,26 @@
+-- Produces log.bin: changes that never reach the log, next to ones that do.
+-- Statements end with @ and autocommit is on, except between the lines
+-- "-- autocommit off" and "-- autocommit on", which run with db2 +c.
+-- LOAD runs NONRECOVERABLE so that the table space is not left backup pending. Its
+-- cursor must not read the table being loaded (SQL0668N reason 5).
+CREATE TABLE G_NLI (ID INT NOT NULL) NOT LOGGED INITIALLY DATA CAPTURE CHANGES@
+INSERT INTO G_NLI VALUES (1)@
+-- autocommit off
+ALTER TABLE G_NLI ACTIVATE NOT LOGGED INITIALLY@
+INSERT INTO G_NLI VALUES (2)@
+COMMIT@
+-- autocommit on
+INSERT INTO G_NLI VALUES (3)@
+CREATE TABLE G_LOAD (ID INT NOT NULL) DATA CAPTURE CHANGES@
+INSERT INTO G_LOAD VALUES (1)@
+DECLARE G_CUR CURSOR FOR SELECT 100 + ROW_NUMBER() OVER () FROM SYSCAT.TABLES FETCH FIRST 2 ROWS ONLY@
+LOAD FROM G_CUR OF CURSOR INSERT INTO G_LOAD NONRECOVERABLE@
+INSERT INTO G_LOAD VALUES (3)@
+CREATE TABLE G_OTHER (ID INT NOT NULL) DATA CAPTURE CHANGES@
+INSERT INTO G_OTHER VALUES (1)@
+-- autocommit off
+CREATE TABLE G_NEW (ID INT NOT NULL) NOT LOGGED INITIALLY DATA CAPTURE CHANGES@
+INSERT INTO G_NEW VALUES (1)@
+COMMIT@
+-- autocommit on
+INSERT INTO G_NEW VALUES (2)@

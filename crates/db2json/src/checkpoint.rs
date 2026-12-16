@@ -143,4 +143,36 @@ mod tests {
         fs::write(&path, "{").unwrap();
         assert!(store.load().is_err());
     }
+
+    #[test]
+    fn a_checkpoint_from_another_version_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint.json");
+        fs::write(
+            &path,
+            r#"{"version": 2, "database": "DB", "restart_lri": {"part1": 1, "part2": 2}, "committed_lri": null}"#,
+        )
+        .unwrap();
+        let error = CheckpointStore::new(&path, "DB").load().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unsupported version 2"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_with_a_type_2_position_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint.json");
+        fs::write(
+            &path,
+            r#"{"version": 1, "database": "DB", "restart_lri": {"type": 2, "part1": 1, "part2": 2}, "committed_lri": null}"#,
+        )
+        .unwrap();
+        let error = CheckpointStore::new(&path, "DB").load().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unsupported LRI type 2"),
+            "{error:#}"
+        );
+    }
 }

@@ -5,6 +5,8 @@ use std::path::Path;
 
 use db2json::decode::{OnDecodeError, TableFilter};
 use db2json::event::{ChangeEvent, Operation};
+use db2json::gaps::{DataGap, GapKind, IgnoredGaps};
+use db2json::lri::Lri;
 use db2json::replay::replay;
 use serde_json::{Value, json};
 
@@ -19,18 +21,59 @@ fn events_in(tables: &[&str]) -> Vec<ChangeEvent> {
 
 /// Events from one capture under `tests/fixtures`.
 fn events_from(fixture: &str, tables: &[&str]) -> Vec<ChangeEvent> {
+    let (events, result) = replay_allowing(fixture, tables, &[]);
+    result.unwrap();
+    events
+}
+
+/// Replays a capture with `IGNORE_GAPS` set to `ignore`. Returns the events
+/// delivered, and how the replay ended.
+fn replay_allowing(
+    fixture: &str,
+    tables: &[&str],
+    ignore: &[&str],
+) -> (Vec<ChangeEvent>, anyhow::Result<()>) {
+    replay_with(fixture, tables, ignore, OnDecodeError::Halt)
+}
+
+fn replay_with(
+    fixture: &str,
+    tables: &[&str],
+    ignore: &[&str],
+    on_error: OnDecodeError,
+) -> (Vec<ChangeEvent>, anyhow::Result<()>) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures")
         .join(fixture);
     let names: Vec<_> = tables.iter().map(|t| format!("DB2INST1.{t}")).collect();
     let filter = TableFilter::parse(&names).unwrap();
+    let gaps = IgnoredGaps::parse(ignore).unwrap();
     let mut out = Vec::new();
-    replay(&dir, filter, OnDecodeError::Halt, &mut |event| {
+    let result = replay(&dir, filter, on_error, gaps, &mut |event| {
         out.push(event);
         Ok(())
-    })
-    .unwrap();
-    out
+    });
+    (out, result)
+}
+
+/// The IDs of the rows inserted, and the gap the replay stopped at, if any.
+fn ids_and_gap(
+    fixture: &str,
+    tables: &[&str],
+    ignore: &[&str],
+) -> (Vec<i64>, Option<(GapKind, String, Lri)>) {
+    let (events, result) = replay_allowing(fixture, tables, ignore);
+    let ids = events
+        .iter()
+        .map(|e| e.after.as_ref().unwrap()["ID"].as_i64().unwrap())
+        .collect();
+    let gap = result.err().map(|e| {
+        let gap = e
+            .downcast_ref::<DataGap>()
+            .unwrap_or_else(|| panic!("not a gap: {e:#}"));
+        (gap.kind, gap.table.clone(), gap.lri)
+    });
+    (ids, gap)
 }
 
 /// Reduces events to `[operation, before, after]`.
@@ -229,9 +272,19 @@ fn rows_larger_than_a_page_flag_the_columns_stored_elsewhere() {
 }
 
 #[test]
-fn rows_written_while_data_capture_was_off_are_absent() {
-    let expected = json!([["INSERT", null, {"ID": 1}], ["INSERT", null, {"ID": 3}]]);
-    assert_eq!(changes("F_CAPTURE"), expected);
+fn turning_data_capture_off_stops_until_allowed() {
+    let (ids, gap) = ids_and_gap("db2-12.1", &["F_CAPTURE"], &[]);
+    let (kind, table, _) = gap.unwrap();
+    assert_eq!(
+        (ids, kind, table.as_str()),
+        (vec![1], GapKind::CaptureDisabled, "F_CAPTURE")
+    );
+    // Row 2 was inserted while capture was off.
+    let allow = ["capture_disabled:DB2INST1.F_CAPTURE"];
+    assert_eq!(
+        ids_and_gap("db2-12.1", &["F_CAPTURE"], &allow),
+        (vec![1, 3], None)
+    );
 }
 
 #[test]
@@ -258,6 +311,7 @@ fn metadata_identifies_the_change() {
     assert_eq!((m.operation, m.tx_seq), (Operation::Insert, 1));
     assert_eq!(m.tx_id, events[0].metadata.tx_id);
     assert!(m.lri > events[0].metadata.lri);
+    assert_eq!(m.source_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     // The date is whenever the capture ran, so check only the shape.
     let ts = m.commit_ts.as_bytes();
     assert!(ts.len() == 20 && ts[4] == b'-' && ts[10] == b'T' && ts.ends_with(b"Z"));
@@ -456,8 +510,9 @@ fn content(fixture: &str) -> Vec<Value> {
         .join("../../tests/fixtures")
         .join(fixture);
     let filter = TableFilter::parse(&["DB2INST1.*".to_string()]).unwrap();
+    let gaps = IgnoredGaps::parse(&["capture_disabled:DB2INST1.F_CAPTURE"]).unwrap();
     let mut out = Vec::new();
-    replay(&dir, filter, OnDecodeError::Halt, &mut |e| {
+    replay(&dir, filter, OnDecodeError::Halt, gaps, &mut |e| {
         let m = &e.metadata;
         out.push(json!([
             m.table,
@@ -481,4 +536,488 @@ fn db2_11_5_writes_what_12_1_writes() {
         assert_eq!(o, n, "event {i} differs");
     }
     assert_eq!(old.len(), new.len());
+}
+
+// The captures in `fixtures/db2-12.1-gaps` come from changes Db2 does not log.
+
+const GAPS: &str = "db2-12.1-gaps";
+
+#[test]
+fn load_stops_at_the_start_of_the_load() {
+    // Rows 101 and 102 were written by LOAD.
+    let (ids, gap) = ids_and_gap(GAPS, &["G_LOAD"], &[]);
+    let at = Lri::new(8608, 5084389);
+    assert_eq!(
+        (ids, gap),
+        (vec![1], Some((GapKind::Load, "G_LOAD".into(), at)))
+    );
+    let allow = ["load:DB2INST1.G_LOAD@8608:5084389"];
+    assert_eq!(ids_and_gap(GAPS, &["G_LOAD"], &allow), (vec![1, 3], None));
+}
+
+#[test]
+fn not_logged_initially_stops_at_creation_and_at_activation() {
+    // G_NLI was created NOT LOGGED INITIALLY, then row 2 was inserted after
+    // ACTIVATE NOT LOGGED INITIALLY. Each is a gap, allowed one at a time.
+    let created = Lri::new(8589, 5084209);
+    let activated = Lri::new(8595, 5084280);
+    let table = || "G_NLI".to_string();
+    let (ids, gap) = ids_and_gap(GAPS, &["G_NLI"], &[]);
+    assert_eq!(
+        (ids, gap),
+        (vec![], Some((GapKind::NotLogged, table(), created)))
+    );
+    let first = ["not_logged:DB2INST1.G_NLI@8589:5084209"];
+    let (ids, gap) = ids_and_gap(GAPS, &["G_NLI"], &first);
+    assert_eq!(
+        (ids, gap),
+        (vec![1], Some((GapKind::NotLogged, table(), activated)))
+    );
+    let both = [first[0], "not_logged:DB2INST1.G_NLI@8595:5084280"];
+    assert_eq!(ids_and_gap(GAPS, &["G_NLI"], &both), (vec![1, 3], None));
+}
+
+#[test]
+fn rows_inserted_where_a_not_logged_table_was_created_are_a_gap() {
+    // Row 1 went in with the CREATE, in one transaction, and is not in the log.
+    let (ids, gap) = ids_and_gap(GAPS, &["G_NEW"], &[]);
+    assert_eq!(ids, Vec::<i64>::new());
+    assert_eq!(
+        gap.map(|(kind, table, _)| (kind, table)),
+        Some((GapKind::NotLogged, "G_NEW".into()))
+    );
+    assert_eq!(
+        ids_and_gap(GAPS, &["G_NEW"], &["not_logged"]),
+        (vec![2], None)
+    );
+}
+
+#[test]
+fn gaps_in_tables_we_do_not_emit_do_not_stop_us() {
+    assert_eq!(ids_and_gap(GAPS, &["G_OTHER"], &[]), (vec![1], None));
+}
+
+#[test]
+fn allowing_every_kind_lets_everything_logged_through() {
+    let all = ["G_NLI", "G_LOAD", "G_OTHER", "G_NEW"];
+    let (events, result) = replay_allowing(GAPS, &all, &["load", "not_logged"]);
+    result.unwrap();
+    let seen: Vec<_> = events
+        .iter()
+        .map(|e| json!([e.metadata.table, e.after.as_ref().unwrap()["ID"]]))
+        .collect();
+    assert_eq!(
+        Value::from(seen),
+        json!([
+            ["G_NLI", 1],
+            ["G_NLI", 3],
+            ["G_LOAD", 1],
+            ["G_LOAD", 3],
+            ["G_OTHER", 1],
+            ["G_NEW", 2]
+        ])
+    );
+}
+
+#[test]
+fn skipping_decode_errors_does_not_skip_gaps() {
+    let (events, result) = replay_with(GAPS, &["G_LOAD"], &[], OnDecodeError::Skip);
+    assert_eq!(events.len(), 1);
+    let error = result.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<DataGap>().map(|g| g.kind),
+        Some(GapKind::Load)
+    );
+}
+
+#[test]
+fn db2_11_5_reports_the_same_gaps() {
+    // Positions differ between the two captures, so compare everything else.
+    let without_lri = |fixture, tables: &[&str], ignore: &[&str]| {
+        let (ids, gap) = ids_and_gap(fixture, tables, ignore);
+        (ids, gap.map(|(kind, table, _)| (kind, table)))
+    };
+    let cases: [(&[&str], &[&str]); 7] = [
+        (&["G_LOAD"], &[]),
+        (&["G_LOAD"], &["load"]),
+        (&["G_NLI"], &[]),
+        (&["G_NLI"], &["not_logged"]),
+        (&["G_NEW"], &[]),
+        (&["G_OTHER"], &[]),
+        (
+            &["G_NLI", "G_LOAD", "G_OTHER", "G_NEW"],
+            &["load", "not_logged"],
+        ),
+    ];
+    for (tables, ignore) in cases {
+        let old = without_lri("db2-11.5-gaps", tables, ignore);
+        assert_eq!(
+            old,
+            without_lri(GAPS, tables, ignore),
+            "{tables:?} {ignore:?}"
+        );
+    }
+    // And it stopped where it should, not merely in the same wrong way.
+    assert_eq!(
+        without_lri("db2-11.5-gaps", &["G_LOAD"], &[]),
+        (vec![1], Some((GapKind::Load, "G_LOAD".to_string())))
+    );
+}
+
+// `fixtures/db2-12.1-dictionary`: a compressed table whose dictionary was rebuilt
+// twice before the log was read.
+const DICTIONARY: &str = "db2-12.1-dictionary";
+
+#[test]
+fn rows_compressed_with_the_previous_dictionary_still_decode() {
+    let allow = ["dictionary:DB2INST1.R_CMP"];
+    let (events, result) = replay_allowing(DICTIONARY, &["R_CMP"], &allow);
+    result.unwrap();
+    let rows: Vec<_> = events
+        .iter()
+        .map(|e| {
+            let image = |i: &Option<_>| i.clone().map(Value::from).unwrap_or(Value::Null);
+            json!([e.metadata.operation, image(&e.before), image(&e.after)])
+        })
+        .collect();
+    let row =
+        |id, a: &str| json!({"ID": id, "A": a, "B": "constant padding for the dictionary     "});
+    assert_eq!(
+        rows,
+        [
+            json!([
+                Operation::Insert,
+                null,
+                row(100002, "dictionary rebuild text two")
+            ]),
+            json!([
+                Operation::Update,
+                row(100001, "dictionary rebuild text one"),
+                row(100001, "dictionary rebuild text one updated")
+            ]),
+            json!([
+                Operation::Insert,
+                null,
+                row(100003, "dictionary rebuild text three")
+            ]),
+        ]
+    );
+}
+
+#[test]
+fn a_row_whose_dictionary_is_gone_stops_until_allowed() {
+    let (ids, gap) = ids_and_gap(DICTIONARY, &["R_CMP"], &[]);
+    assert_eq!(
+        (ids, gap),
+        (
+            vec![],
+            Some((
+                GapKind::Dictionary,
+                "R_CMP".to_string(),
+                Lri::new(8772, 5088798)
+            ))
+        )
+    );
+    // Not a decoding error: skipping those must not skip this.
+    let (events, result) = replay_with(DICTIONARY, &["R_CMP"], &[], OnDecodeError::Skip);
+    assert!(events.is_empty());
+    assert!(result.unwrap_err().downcast_ref::<DataGap>().is_some());
+}
+
+#[test]
+fn a_lost_dictionary_in_a_table_we_do_not_emit_does_not_stop_us() {
+    let (_, result) = replay_allowing(DICTIONARY, &["ORDERS"], &[]);
+    result.unwrap();
+}
+
+// `fixtures/db2-12.1-dropped`: a row-compressed table (D_COMP) and a plain one
+// (D_PLAIN) dropped before their changes were read. Db2 returns D_COMP's row
+// changes with sqlcode -204 and D_PLAIN's normally.
+
+const DROPPED: &str = "db2-12.1-dropped";
+
+#[test]
+fn a_dropped_compressed_table_is_skipped_like_any_dropped_table() {
+    let all = ["D_PLAIN", "D_COMP", "D_KEPT"];
+    assert_eq!(ids_and_gap(DROPPED, &all, &[]), (vec![1, 2], None));
+    let (events, _) = replay_allowing(DROPPED, &all, &[]);
+    assert!(events.iter().all(|e| e.metadata.table == "D_KEPT"));
+}
+
+#[test]
+fn an_unreadable_row_in_a_table_that_still_exists_is_a_gap() {
+    // As if D_COMP had not been dropped: put it back in a copy of the catalog.
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures")
+        .join(DROPPED);
+    std::fs::copy(fixture.join("log.bin"), dir.path().join("log.bin")).unwrap();
+    let mut catalog: Value =
+        serde_json::from_slice(&std::fs::read(fixture.join("catalog.json")).unwrap()).unwrap();
+    catalog["tables"].as_array_mut().unwrap().push(json!({
+        "id": {"tablespace": 4, "object": 27},
+        "schema": "DB2INST1",
+        "name": "D_COMP",
+        "columns": [
+            {"name": "ID", "type": "integer", "nullable": false},
+            {"name": "A", "type": {"var_char": {"encoding": "utf8"}}, "nullable": true}
+        ]
+    }));
+    std::fs::write(dir.path().join("catalog.json"), catalog.to_string()).unwrap();
+
+    let filter = TableFilter::parse(&["DB2INST1.D_COMP"]).unwrap();
+    let error = replay(
+        dir.path(),
+        filter,
+        OnDecodeError::Halt,
+        IgnoredGaps::default(),
+        &mut |_| Ok(()),
+    )
+    .unwrap_err();
+    let gap = error
+        .downcast_ref::<DataGap>()
+        .unwrap_or_else(|| panic!("{error:#}"));
+    assert_eq!(
+        (gap.kind, gap.table.as_str(), gap.lri),
+        (GapKind::Dictionary, "D_COMP", Lri::new(9344, 5098334))
+    );
+}
+
+/// Every real capture comes from one log stream, with positions that only
+/// increase. Reading a pureScale log relies on the same, so these are checked on
+/// every record (`topology::LogOrder`); this shows they hold on what Db2 wrote.
+#[test]
+fn captures_have_one_log_stream_and_increasing_positions() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let mut fixtures = 0;
+    for dir in std::fs::read_dir(&root).unwrap() {
+        let dir = dir.unwrap().path();
+        let log = std::fs::read(dir.join("log.bin")).unwrap();
+        let mut last = None;
+        for record in db2json::parser::records(&log) {
+            let record = record.unwrap();
+            assert_eq!(record.stream.0, 0, "{}", dir.display());
+            assert!(last < Some(record.lri), "{}: {}", dir.display(), record.lri);
+            last = Some(record.lri);
+        }
+        fixtures += 1;
+    }
+    assert!(fixtures >= 8);
+}
+
+#[test]
+fn single_member_events_have_no_log_stream() {
+    let events = events("F_TYPES");
+    assert!(!events.is_empty());
+    assert!(events.iter().all(|e| e.metadata.log_stream.is_none()));
+    let json = serde_json::to_string(&events[0]).unwrap();
+    assert!(!json.contains("log_stream"), "{json}");
+}
+
+/// `[operation, before, after]` for each event of `tables` in the
+/// `db2-12.1-keys` capture, in delivery order.
+fn key_changes(tables: &[&str]) -> Vec<Value> {
+    events_from("db2-12.1-keys", tables)
+        .iter()
+        .map(|e| json!([e.metadata.table, e.metadata.operation, e.before, e.after]))
+        .collect()
+}
+
+#[test]
+fn a_primary_key_update_shows_the_old_key_and_the_new() {
+    assert_eq!(
+        key_changes(&["K_PK"])[2],
+        json!(["K_PK", "UPDATE", {"ID": 1, "A": "one"}, {"ID": 100, "A": "one"}])
+    );
+}
+
+#[test]
+fn generated_identity_values_are_captured() {
+    let expected = json!([
+        ["K_IDENT", "INSERT", null, {"ID": 10, "A": "a"}],
+        ["K_IDENT", "INSERT", null, {"ID": 11, "A": "b"}],
+    ]);
+    assert_eq!(Value::from(key_changes(&["K_IDENT"])), expected);
+}
+
+#[test]
+fn changes_made_by_a_cascading_delete_arrive_with_the_delete() {
+    let events = events_from("db2-12.1-keys", &["K_PARENT", "K_CHILD", "K_ORPHAN"]);
+    let delete = &events[6..];
+    let changes: Vec<_> = delete
+        .iter()
+        .map(|e| json!([e.metadata.table, e.metadata.operation, e.before, e.after]))
+        .collect();
+    let expected = json!([
+        ["K_PARENT", "DELETE", {"ID": 1}, null],
+        ["K_CHILD", "DELETE", {"ID": 10, "PARENT": 1}, null],
+        ["K_CHILD", "DELETE", {"ID": 11, "PARENT": 1}, null],
+        ["K_ORPHAN", "UPDATE", {"ID": 30, "PARENT": 1}, {"ID": 30, "PARENT": null}],
+    ]);
+    assert_eq!(Value::from(changes), expected);
+    assert!(
+        delete
+            .iter()
+            .all(|e| e.metadata.tx_id == delete[0].metadata.tx_id)
+    );
+    let seqs: Vec<_> = delete.iter().map(|e| e.metadata.tx_seq).collect();
+    assert_eq!(seqs, [0, 1, 2, 3]);
+}
+
+#[test]
+fn quoted_names_keep_their_case() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/db2-12.1-keys");
+    let run = |pattern: &str| {
+        let mut out = Vec::new();
+        replay(
+            &dir,
+            TableFilter::parse(&[pattern]).unwrap(),
+            OnDecodeError::Halt,
+            IgnoredGaps::default(),
+            &mut |event| {
+                out.push(event);
+                Ok(())
+            },
+        )
+        .unwrap();
+        out
+    };
+    let events = run("testSchema.tablea");
+    assert_eq!(events.len(), 1);
+    let m = &events[0].metadata;
+    assert_eq!(
+        (m.schema.as_str(), m.table.as_str()),
+        ("testSchema", "tablea")
+    );
+    assert_eq!(
+        Value::from(events[0].after.clone().unwrap()),
+        json!({"id": 1, "Name": "x"})
+    );
+    // Names are compared exactly, as Db2 stores them.
+    assert!(run("TESTSCHEMA.TABLEA").is_empty());
+}
+
+#[test]
+fn every_timestamp_precision_keeps_its_digits_at_both_ends_of_the_calendar() {
+    let row = |date: &str, digit: char| {
+        let ts = |p: usize| match p {
+            0 => date.to_string(),
+            p => format!("{date}.{}", digit.to_string().repeat(p)),
+        };
+        json!({
+            "T0": ts(0), "T1": ts(1), "T3": ts(3), "T6": ts(6),
+            "T7": ts(7), "T9": ts(9), "T11": ts(11), "T12": ts(12),
+        })
+    };
+    let events = events_from("db2-12.1-keys", &["K_TS"]);
+    let mut after: Vec<_> = events
+        .iter()
+        .map(|e| {
+            let mut row = e.after.clone().unwrap();
+            row.remove("ID");
+            Value::from(row)
+        })
+        .collect();
+    assert_eq!(after.remove(0), row("0001-01-01T00:00:00", '0'));
+    assert_eq!(after.remove(0), row("9999-12-31T23:59:59", '9'));
+    let digits = "123456789012";
+    let expected: serde_json::Map<_, _> = [0, 1, 3, 6, 7, 9, 11, 12]
+        .into_iter()
+        .map(|p| {
+            let ts = match p {
+                0 => "2026-12-15T13:14:15".to_string(),
+                p => format!("2026-12-15T13:14:15.{}", &digits[..p]),
+            };
+            (format!("T{p}"), Value::from(ts))
+        })
+        .collect();
+    assert_eq!(after.remove(0), Value::from(expected));
+}
+
+#[test]
+fn columns_filled_by_their_default_show_the_default() {
+    let expected = json!([[
+        "K_DEFAULT", "INSERT", null,
+        {"ID": 1, "A": 0, "B": "dflt", "C": "   ", "D": "2026-01-01", "E": "1.50"}
+    ]]);
+    assert_eq!(Value::from(key_changes(&["K_DEFAULT"])), expected);
+}
+
+#[test]
+fn characters_outside_the_basic_plane_survive_every_text_type() {
+    let expected = json!([[
+        "K_UNICODE", "INSERT", null,
+        {
+            "ID": 1, "VC": "a\u{1F600}b", "VG": "c\u{1F600}d",
+            // A surrogate pair is two of GRAPHIC(4)'s four code units.
+            "GR": "e\u{1F600} ", "NV": "\u{20BB7}f", "DBC": "g\u{1F600}h",
+        }
+    ]]);
+    assert_eq!(Value::from(key_changes(&["K_UNICODE"])), expected);
+}
+
+#[test]
+fn moving_a_row_to_another_range_partition_is_a_delete_and_an_insert() {
+    let events = events_from("db2-12.1-keys", &["K_RANGE"]);
+    let changes: Vec<_> = events
+        .iter()
+        .map(|e| json!([e.metadata.operation, e.before, e.after]))
+        .collect();
+    let expected = json!([
+        ["INSERT", null, {"ID": 1, "R": 1}],
+        ["DELETE", {"ID": 1, "R": 1}, null],
+        ["INSERT", null, {"ID": 1, "R": 7}],
+    ]);
+    assert_eq!(Value::from(changes), expected);
+    assert_eq!(events[1].metadata.tx_id, events[2].metadata.tx_id);
+}
+
+#[test]
+fn rows_written_after_a_column_type_change_decode_with_the_new_type() {
+    let expected = json!([[
+        "K_RETYPE", "INSERT", null,
+        {"ID": 1, "A": 5_000_000_000_i64, "B": "longer than five"}
+    ]]);
+    assert_eq!(Value::from(key_changes(&["K_RETYPE"])), expected);
+}
+
+#[test]
+fn every_event_carries_its_transactions_commit_position() {
+    let tables = [
+        "F_TYPES",
+        "F_VALUECOMP",
+        "F_MOVED",
+        "F_SAVEPOINT",
+        "F_ALTER",
+    ];
+    let events = events_in(&tables);
+    assert!(events.len() > 10);
+    let mut transactions = 0;
+    for tx in events.chunk_by(|a, b| a.metadata.tx_id == b.metadata.tx_id) {
+        transactions += 1;
+        let commit = tx[0].metadata.commit_lri.unwrap();
+        for e in tx {
+            assert_eq!(e.metadata.commit_lri, Some(commit));
+            // The change comes before the commit that made it permanent.
+            assert!(e.metadata.lri < commit, "{} >= {commit}", e.metadata.lri);
+        }
+    }
+    assert!(transactions > 5);
+    // Delivered in commit order, and no two transactions share a commit.
+    let commits: Vec<_> = events
+        .iter()
+        .map(|e| e.metadata.commit_lri.unwrap())
+        .collect();
+    assert!(commits.is_sorted());
+    let mut distinct = commits.clone();
+    distinct.dedup();
+    assert_eq!(distinct.len(), transactions);
+}
+
+#[test]
+fn the_commit_position_orders_transactions_that_started_in_the_other_order() {
+    // In F_IL, connection B starts after A but commits first.
+    let events = events("F_IL");
+    assert!(events[0].metadata.lri > events[1].metadata.lri);
+    assert!(events[0].metadata.commit_lri.unwrap() < events[1].metadata.commit_lri.unwrap());
 }

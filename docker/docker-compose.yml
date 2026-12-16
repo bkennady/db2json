@@ -47,6 +47,8 @@ services:
       DB2_DSN: "DATABASE=TESTDB;HOSTNAME=db2;PORT=50000;PROTOCOL=TCPIP;UID=db2inst1;PWD=${DB2_PASSWORD:-Password123!};"
       SINK_MODE: http
       SINK_HTTP_URL: http://mock-sink:9090/events
+      # Data gaps to continue past; see "Data gaps" in README.md.
+      IGNORE_GAPS: ${IGNORE_GAPS:-}
     volumes:
       - db2json_state:/var/lib/db2json
     restart: unless-stopped

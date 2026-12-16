@@ -4,7 +4,7 @@ Change data capture for IBM Db2 LUW. Reads the transaction log through IBM's `db
 API and emits each committed row change as one line of JSON, to stdout or an HTTP endpoint.
 
 ```json
-{"metadata":{"source":"db2json","database":"TESTDB","schema":"DB2INST1","table":"ORDERS","operation":"UPDATE","tx_id":"00000000000004A2","tx_seq":0,"lri":{"type":1,"part1":412,"part2":8910421},"commit_ts":"2026-12-15T19:22:04Z"},"before":{"ORDER_ID":1001,"STATUS":"PENDING","AMOUNT":"149.50"},"after":{"ORDER_ID":1001,"STATUS":"SHIPPED","AMOUNT":"149.50"}}
+{"metadata":{"source":"db2json","database":"TESTDB","schema":"DB2INST1","table":"ORDERS","operation":"UPDATE","tx_id":"00000000000004A2","tx_seq":0,"lri":{"type":1,"part1":412,"part2":8910421},"commit_ts":"2026-12-15T19:22:04Z","commit_lri":{"type":1,"part1":412,"part2":8910433},"source_version":"1.0.0"},"before":{"ORDER_ID":1001,"STATUS":"PENDING","AMOUNT":"149.50"},"after":{"ORDER_ID":1001,"STATUS":"SHIPPED","AMOUNT":"149.50"}}
 ```
 
 ## Quick start
@@ -46,6 +46,10 @@ docker run --restart unless-stopped -v db2json_state:/var/lib/db2json \
 The volume holds the checkpoint. db2json exits on errors it cannot safely handle, including
 a lost connection, and resumes from the checkpoint when restarted.
 
+Exit status 3 means a **data gap**: a table db2json emits was changed without logging the rows
+(see [Data gaps](#data-gaps)). Restarting stops at the same place again, so alert on it rather
+than only restarting. With systemd, `RestartPreventExitStatus=3` stops the restart loop.
+
 ### Configuration
 
 Precedence: flag, environment variable, TOML file (`--config` or `DB2JSON_CONFIG`). Flags
@@ -56,6 +60,7 @@ are the variable names in kebab case (`--batch-size`), TOML keys in snake case
 |---|---|---|
 | `DB2_DSN` | required | Db2 CLI connection string |
 | `TABLES` | all | Comma-separated `SCHEMA.TABLE` or `SCHEMA.*`, case-sensitive |
+| `EXCLUDE_TABLES` | none | Same form; never emitted, even if `TABLES` includes them |
 | `START_FROM` | `current` | Without a checkpoint: `current`, `activation` or `PART1:PART2` |
 | `CHECKPOINT_PATH` | `checkpoint.json` | In the image: `/var/lib/db2json/checkpoint.json` |
 | `SINK_MODE` | `stdout` | `stdout` or `http` |
@@ -67,8 +72,10 @@ are the variable names in kebab case (`--batch-size`), TOML keys in snake case
 | `POLL_INTERVAL_MS` | `200` | Pause at the end of the log |
 | `LOG_BUFFER_BYTES` | `1048576` | Read buffer, at least `65536` |
 | `ON_DECODE_ERROR` | `halt` | `skip` logs the error and **drops the event** |
+| `IGNORE_GAPS` | none | Data gaps to log and continue past, comma separated. See [Data gaps](#data-gaps) |
 | `SPILL_THRESHOLD_BYTES` | `67108864` | Memory per transaction before spilling to disk |
 | `SPILL_DIR` | system temp | Spill location |
+| `ALLOW_PURESCALE` | `false` | Read a pureScale database. Experimental, see [Limitations](#limitations) |
 
 `RUST_LOG` sets the log level (default `info`). Logs go to stderr.
 
@@ -76,6 +83,16 @@ are the variable names in kebab case (`--batch-size`), TOML keys in snake case
 
 **Delivery** is at least once, in commit order. Deduplicate on `metadata.lri` plus
 `metadata.tx_seq`.
+
+`metadata.lri` is where the change is in the log, and `metadata.commit_lri` where its
+transaction committed: the same on every event of a transaction, and increasing from one
+transaction to the next. `metadata.source_version` is the db2json version that wrote the
+event. It is not part of the event's identity, so an event sent again after an upgrade may
+differ in it.
+
+At startup db2json warns about each pattern in `TABLES` or `EXCLUDE_TABLES` that matches no
+table, and when the two leave no table to emit. It still starts, since the table may be
+created later.
 
 **HTTP** batches are POSTed as `application/x-ndjson`. Any 2xx accepts the whole batch.
 Network errors, 408, 429 and 5xx are retried with backoff. Anything else, including a
@@ -105,13 +122,66 @@ Values missing from the log are null and listed in `metadata.unavailable_columns
 
 The list covers `before` and `after` together; a non-null value in either is valid.
 
+On pureScale, `metadata.log_stream` names the member's log stream the transaction ran in.
+`tx_id` is only unique within one stream. The field is absent on other databases.
+
+## Data gaps
+
+Some Db2 operations change rows without logging them, so db2json cannot capture those rows.
+When it finds one in a table it emits, db2json stops before that transaction with exit
+status 3 and a message naming the table, the LRI and the rule that would allow it. Gaps in
+tables outside `TABLES`, and in transactions that roll back, are ignored.
+
+| Kind | Caused by | What is missing |
+|---|---|---|
+| `load` | the `LOAD` utility | every row it wrote |
+| `not_logged` | `ALTER TABLE ... ACTIVATE NOT LOGGED INITIALLY`, or `CREATE TABLE ... NOT LOGGED INITIALLY` | changes in that transaction |
+| `capture_disabled` | `ALTER TABLE ... DATA CAPTURE NONE` | every later change, until `DATA CAPTURE CHANGES` |
+| `dictionary` | `REORG ... RESETDICTIONARY` on a `COMPRESS YES` table, twice or more while db2json is behind | each change compressed with a dictionary Db2 no longer keeps |
+
+To continue, bring the receiver's copy of the table up to date some other way, then add a rule
+to `IGNORE_GAPS` and restart. With the compose file in
+`docker/`, `IGNORE_GAPS=... docker compose -f docker/docker-compose.yml up -d db2json` applies a rule. A rule is `KIND[:SCHEMA.TABLE][@PART1:PART2]`:
+
+| Rule | Allows |
+|---|---|
+| `load:APP.ORDERS@8608:5084389` | that one gap, as given in the error (safest) |
+| `load:APP.STAGING` | every `LOAD` into one table |
+| `not_logged:APP.*` | `NOT LOGGED INITIALLY` on any table in a schema |
+| `dictionary:APP.ORDERS` | every unreadable compressed change in one table, as given in the error |
+| `load,not_logged,capture_disabled,dictionary` | everything: warn and continue |
+
+In TOML: `ignore_gaps = ["load:APP.STAGING", "capture_disabled"]`. Every gap a rule allows is
+still logged as a warning. A table created `NOT LOGGED INITIALLY` counts as a gap even if
+nothing was inserted in the creating transaction, because the log cannot show which it was.
+Gaps are detected the same way on Db2 11.5.9 and 12.1.
+
+Db2 keeps the current compression dictionary and the one before it, so one dictionary rebuild
+while db2json is behind costs nothing. After a second, the changes compressed with the oldest
+dictionary cannot be expanded. Each one is its own gap, so the error suggests a rule for the
+whole table rather than one LRI; remove it once db2json has caught up. A change of this kind
+that is undone by `ROLLBACK TO SAVEPOINT` still stops db2json, because Db2 does not say which
+row it was. Only the 12.1 capture shows this case.
+
 ## Limitations
 
 - **Versions:** tested on Db2 12.1, and on captured logs from 11.5.9. Requires 11.5.8 or later.
-- **Untested:** column-organized tables, pureScale, multi-partition (DPF) databases.
+- **Untested:** column-organized tables.
+- **pureScale: experimental, never run on a cluster.** db2json refuses a pureScale database
+  unless `ALLOW_PURESCALE=true`. `db2ReadLog` merges the members' logs itself. db2json
+  keys transactions by member and stops if the merged log breaks what the checkpoint
+  relies on (positions that only increase). `db2ReadLog` may wait for member crash
+  recovery, so a stop can be delayed until it returns; the checkpoint is behind, so
+  nothing is lost. If you run pureScale, please share a `db2json capture` (no opt-in
+  needed) of synthetic data.
+- **Not yet supported (planned):** multi-partition (DPF) databases.
+- **Table definitions** come from the live catalog until schema history is built. Behind the
+  log, rows logged before an `ALTER TABLE` usually stop db2json. After a change that keeps
+  the physical layout, such as a column rename, they can decode with the new definition.
 - **Encodings:** only code pages 1208 (UTF-8), 819 and 1252. Invalid text is a decode error.
 - **Never captured:** changes made by `LOAD`, under `NOT LOGGED INITIALLY`, or with
-  `DATA CAPTURE NONE`.
+  `DATA CAPTURE NONE`. db2json stops when it meets one; see [Data gaps](#data-gaps). Only
+  `LOAD ... INSERT` has been captured so far; other `LOAD` modes may log differently.
 - **First start:** transactions already open are delivered without their earlier changes.
 - **Moves between partitions or MDC cells** arrive as `DELETE` plus `INSERT`.
 - **`TRUNCATE`** of a partitioned table emits one event per partition.

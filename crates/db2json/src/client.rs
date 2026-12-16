@@ -2,7 +2,6 @@
 //!
 //! All of the crate's `unsafe` code is here.
 
-use std::collections::BTreeSet;
 use std::marker::PhantomData;
 use std::path::Path;
 use std::ptr;
@@ -12,9 +11,9 @@ use anyhow::{Context, anyhow, bail};
 use db2_sys as ffi;
 
 use crate::lri::Lri;
-use crate::parser::{self, Body, TableId};
+use crate::parser::TableId;
 use crate::pipeline::{LogSource, Read};
-use crate::replay::{CATALOG_FILE, LOG_FILE, SavedCatalog, SavedTable};
+use crate::replay::{CATALOG_FILE, LOG_FILE, SavedCatalog, SavedTable, tables_to_save};
 use crate::schema::{Catalog, Column, ColumnType, TableSchema};
 
 /// API level whose structure layouts we use. Works against Db2 11.5.8 and later.
@@ -151,6 +150,39 @@ impl Client {
         &self.database
     }
 
+    /// Whether the database runs on pureScale: only a pureScale instance has a
+    /// cluster caching facility. A failed query is an error, not a "no".
+    pub fn is_purescale(&mut self) -> anyhow::Result<bool> {
+        let rows = self
+            .query("SELECT COUNT(*) FROM SYSIBMADM.DB2_CF")
+            .context("checking whether the database is pureScale")?;
+        let count = rows
+            .into_iter()
+            .flatten()
+            .next()
+            .flatten()
+            .context("Db2 did not report how many caching facilities it has")?;
+        let count: u64 = count
+            .trim()
+            .parse()
+            .with_context(|| format!("unexpected caching facility count {count:?}"))?;
+        Ok(count > 0)
+    }
+
+    /// Every table whose changes could be emitted, as `(schema, table)`.
+    pub fn tables(&mut self) -> anyhow::Result<Vec<(String, String)>> {
+        self.query(
+            "SELECT TABSCHEMA, TABNAME FROM SYSCAT.TABLES WHERE TYPE IN ('T', 'S', 'H', 'U')",
+        )
+        .context("listing tables")?
+        .into_iter()
+        .map(|row| match &row[..] {
+            [Some(schema), Some(name)] => Ok((schema.trim_end().to_string(), name.clone())),
+            _ => bail!("unexpected catalog row {row:?}"),
+        })
+        .collect()
+    }
+
     /// Runs a query and returns every value as text, with `None` for NULL.
     fn query(&mut self, sql: &str) -> anyhow::Result<Vec<Vec<Option<String>>>> {
         let stmt = Handle::new(ffi::SQL_HANDLE_STMT as i16, self.dbc.raw)?;
@@ -280,6 +312,10 @@ impl Client {
                     ": a log file we need has been removed; restore it to the archive path"
                 }
                 -1092 => ": reading the log needs SYSADM or DBADM authority",
+                -1273 => {
+                    ": the log was written before a pureScale member was dropped and cannot \
+                     be read; start from a later position"
+                }
                 _ => "",
             };
             bail!("db2ReadLog failed with SQL{code} ({}){hint}", detail.trim());
@@ -288,7 +324,7 @@ impl Client {
     }
 
     /// Saves the log from `from` to its current end, with table definitions.
-    pub fn capture(&mut self, from: Lri, dir: &Path) -> anyhow::Result<()> {
+    pub fn capture(&mut self, from: Lri, dir: &Path, purescale: bool) -> anyhow::Result<()> {
         let (mut log, mut buf, mut next) = (Vec::new(), Vec::new(), from);
         loop {
             let read = self.read(next, &mut buf)?;
@@ -298,14 +334,17 @@ impl Client {
                 break;
             }
         }
-        let mut ids = BTreeSet::new();
-        for record in parser::records(&log) {
-            if let Body::Rows { table, .. } | Body::Truncate(table) =
-                record.context("parsing the captured log")?.body
-            {
-                ids.insert(table);
-            }
-        }
+        // The log is saved first: one that cannot be parsed is what captures are for.
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        let log_path = dir.join(LOG_FILE);
+        std::fs::write(&log_path, &log)
+            .with_context(|| format!("writing {}", log_path.display()))?;
+        let ids = tables_to_save(&log).with_context(|| {
+            format!(
+                "saved {}, but could not read it to choose table definitions",
+                log_path.display()
+            )
+        })?;
         let mut tables = Vec::new();
         for id in ids {
             if let Some(definition) = self.load(id)? {
@@ -314,15 +353,14 @@ impl Client {
         }
         let catalog = SavedCatalog {
             database: self.database.clone(),
+            purescale,
             tables,
         };
         let definitions =
             serde_json::to_vec_pretty(&catalog).context("serializing the table definitions")?;
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        for (name, bytes) in [(LOG_FILE, &log), (CATALOG_FILE, &definitions)] {
-            let path = dir.join(name);
-            std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
-        }
+        let catalog_path = dir.join(CATALOG_FILE);
+        std::fs::write(&catalog_path, definitions)
+            .with_context(|| format!("writing {}", catalog_path.display()))?;
         tracing::info!(bytes = log.len(), tables = catalog.tables.len(), %next, "captured");
         Ok(())
     }

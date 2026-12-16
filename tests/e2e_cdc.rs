@@ -19,11 +19,18 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 const SETTLE: Duration = Duration::from_secs(2);
 
 fn compose(args: &[&str], stdin: &str) -> String {
+    compose_with(args, stdin, "")
+}
+
+/// Runs `docker compose` with `IGNORE_GAPS` set to `ignore_gaps`, so that the
+/// shell running the test cannot change what db2json is started with.
+fn compose_with(args: &[&str], stdin: &str, ignore_gaps: &str) -> String {
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker/docker-compose.yml");
     let mut child = Command::new("docker")
         .args(["compose", "-f"])
         .arg(file)
         .args(args)
+        .env("IGNORE_GAPS", ignore_gaps)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -53,6 +60,24 @@ fn sql(statements: &str) {
     compose(
         &["exec", "-T", "db2", "su", "-", "db2inst1", "-c", script],
         &statements,
+    );
+}
+
+/// Closes the current log file and archives it. Db2 refuses this from a
+/// session that is connected to the database (SQL1493N).
+fn archive_log() {
+    compose(
+        &[
+            "exec",
+            "-T",
+            "db2",
+            "su",
+            "-",
+            "db2inst1",
+            "-c",
+            "db2 archive log for database TESTDB",
+        ],
+        "",
     );
 }
 
@@ -141,7 +166,10 @@ fn checkpoint() -> Value {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Docker; takes minutes on first run"]
 async fn sql_to_json() {
-    compose(
+    // A run that failed during the LOAD step leaves db2json stopped at that gap.
+    // Allow it, as an operator would.
+    let stuck = stuck_at_the_load_gap();
+    compose_with(
         &[
             "up",
             "--detach",
@@ -151,6 +179,7 @@ async fn sql_to_json() {
             "900",
         ],
         "",
+        stuck.as_deref().unwrap_or_default(),
     );
     let sink = Sink::new();
 
@@ -171,6 +200,11 @@ async fn sql_to_json() {
         assert!(start.elapsed() < TIMEOUT, "the marker row never arrived");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    if stuck.is_some() {
+        compose(&["up", "--detach", "--wait", "db2json"], "");
+    }
+    // Tables a failed run left behind. Safe to drop now that db2json has caught up.
+    sql("DROP TABLE IF EXISTS E2E_DDL; DROP TABLE IF EXISTS E2E_LOAD; COMMIT;");
     sink.clear().await;
 
     // Committed changes arrive in order; the rolled back one does not.
@@ -191,6 +225,16 @@ async fn sql_to_json() {
     let committed = checkpoint()["committed_lri"].clone();
     let committed: db2json::lri::Lri = serde_json::from_value(committed).unwrap();
     assert!(committed > events[2].metadata.lri);
+    assert!(committed >= events[2].metadata.commit_lri.unwrap());
+    assert!(
+        events
+            .iter()
+            .all(|e| Some(e.metadata.lri) < e.metadata.commit_lri)
+    );
+    assert_eq!(
+        events[0].metadata.source_version.as_deref(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
 
     // Restart while one transaction is open and a later one has been delivered.
     sink.clear().await;
@@ -242,5 +286,97 @@ async fn sql_to_json() {
         json!({"ORDER_ID": 3})
     );
 
-    sql("DROP TABLE E2E_DDL; DELETE FROM ORDERS; COMMIT;");
+    // LOAD writes rows without logging them. db2json stops at the gap, and goes
+    // on only once IGNORE_GAPS allows it.
+    sink.clear().await;
+    sql(
+        "CREATE TABLE E2E_LOAD (ORDER_ID INT NOT NULL) DATA CAPTURE CHANGES;
+         INSERT INTO E2E_LOAD VALUES (1);
+         COMMIT;",
+    );
+    assert_eq!(ids(&sink.expect(1).await), [1]);
+    sink.clear().await;
+    sql("DECLARE E2E_CUR CURSOR FOR
+           SELECT 100 + ROW_NUMBER() OVER () FROM SYSCAT.TABLES FETCH FIRST 2 ROWS ONLY;
+         LOAD FROM E2E_CUR OF CURSOR INSERT INTO E2E_LOAD NONRECOVERABLE;
+         INSERT INTO E2E_LOAD VALUES (3);
+         COMMIT;");
+    let container = compose(&["ps", "--all", "--quiet", "db2json"], "");
+    let start = Instant::now();
+    while exit_code(container.trim()) != Some(3) {
+        assert!(
+            start.elapsed() < TIMEOUT,
+            "db2json did not exit with status 3"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let logs = compose(&["logs", "--no-color", "db2json"], "");
+    let rule = gap_rule(&logs).unwrap_or_else(|| panic!("no IGNORE_GAPS rule in the log:\n{logs}"));
+    assert!(rule.starts_with("load:DB2INST1.E2E_LOAD@"), "{rule}");
+    // Neither the loaded rows nor the insert after them were sent.
+    sink.expect(0).await;
+
+    let up = ["up", "--detach", "--wait", "db2json"];
+    compose_with(&up, "", &rule);
+    assert_eq!(ids(&sink.expect(1).await), [3]);
+    // Back to the default, so that later runs start without the rule.
+    compose(&up, "");
+
+    // The log moves on to new files while db2json reads it, and while it is
+    // stopped: on restart it reads from its checkpoint through the closed files.
+    sink.clear().await;
+    sql("INSERT INTO ORDERS VALUES (4001, 'ARCHIVE', 1); COMMIT;");
+    archive_log();
+    sql("INSERT INTO ORDERS VALUES (4002, 'ARCHIVE', 2); COMMIT;");
+    assert_eq!(ids(&sink.expect(2).await), [4001, 4002]);
+    sink.clear().await;
+    compose(&["stop", "db2json"], "");
+    sql("INSERT INTO ORDERS VALUES (4003, 'ARCHIVE', 3); COMMIT;");
+    for _ in 0..3 {
+        archive_log();
+    }
+    sql("INSERT INTO ORDERS VALUES (4004, 'ARCHIVE', 4); COMMIT;");
+    compose(&up, "");
+    assert_eq!(ids(&sink.expect(2).await), [4003, 4004]);
+
+    sql("DROP TABLE E2E_DDL; DROP TABLE E2E_LOAD; DELETE FROM ORDERS; COMMIT;");
+}
+
+/// The exit status a stopped container last returned. A running one has none.
+/// One waiting to be restarted counts as stopped, although Docker reports it as
+/// running.
+fn exit_code(container: &str) -> Option<i32> {
+    let output = Command::new("docker")
+        .args([
+            "inspect",
+            "--format",
+            "{{.State.Status}} {{.State.ExitCode}}",
+        ])
+        .arg(container)
+        .output()
+        .unwrap();
+    let state = String::from_utf8(output.stdout).unwrap();
+    match state.split_whitespace().collect::<Vec<_>>()[..] {
+        ["exited" | "restarting", code] => code.parse().ok(),
+        _ => None,
+    }
+}
+
+/// The rule that allows the gap db2json last stopped at, if it is stopped at the
+/// LOAD of an earlier run.
+fn stuck_at_the_load_gap() -> Option<String> {
+    let container = compose(&["ps", "--all", "--quiet", "db2json"], "");
+    if container.trim().is_empty() || exit_code(container.trim()) != Some(3) {
+        return None;
+    }
+    let logs = compose(&["logs", "--no-color", "--tail", "20", "db2json"], "");
+    gap_rule(&logs).filter(|rule| rule.starts_with("load:DB2INST1.E2E_LOAD@"))
+}
+
+/// The last `IGNORE_GAPS` rule db2json suggested in `logs`.
+fn gap_rule(logs: &str) -> Option<String> {
+    logs.lines().rev().find_map(|line| {
+        line.split_once("IGNORE_GAPS=")
+            .map(|(_, rule)| rule.trim().to_string())
+    })
 }
