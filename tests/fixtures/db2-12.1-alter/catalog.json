@@ -1,0 +1,269 @@
+{
+  "database": "LATIN1",
+  "tables": [
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 13
+      },
+      "schema": "DB2INST1",
+      "name": "A_NLLOB",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "C",
+          "type": {
+            "clob": {
+              "encoding": "latin1"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "B",
+          "type": "blob",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 14
+      },
+      "schema": "DB2INST1",
+      "name": "A_NLINL",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "C",
+          "type": {
+            "clob": {
+              "encoding": "latin1"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 15
+      },
+      "schema": "DB2INST1",
+      "name": "A_VC",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "V",
+          "type": {
+            "var_char": {
+              "encoding": "latin1"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "D",
+          "type": "integer",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 16
+      },
+      "schema": "DB2INST1",
+      "name": "A_DROPCOL",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "KEPT",
+          "type": "integer",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 17
+      },
+      "schema": "DB2INST1",
+      "name": "A_SAMESHAPE",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "V",
+          "type": "small_int",
+          "nullable": true
+        },
+        {
+          "name": "W",
+          "type": "small_int",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 18
+      },
+      "schema": "DB2INST1",
+      "name": "A_RECREATE",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "V",
+          "type": {
+            "var_char": {
+              "encoding": "latin1"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "X",
+          "type": "date",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 19
+      },
+      "schema": "DB2INST1",
+      "name": "A_PART_OLD",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "V",
+          "type": "integer",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 20
+      },
+      "schema": "DB2INST1",
+      "name": "A_PART",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "V",
+          "type": "integer",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 21
+      },
+      "schema": "DB2INST1",
+      "name": "A_PART",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "V",
+          "type": "integer",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 256
+      },
+      "schema": "DB2INST1",
+      "name": "A_BULK",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "V",
+          "type": {
+            "var_char": {
+              "encoding": "latin1"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 257
+      },
+      "schema": "DB2INST1",
+      "name": "A_APPEND",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "V",
+          "type": {
+            "var_char": {
+              "encoding": "latin1"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    }
+  ]
+}

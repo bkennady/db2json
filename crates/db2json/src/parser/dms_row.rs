@@ -112,6 +112,14 @@ fn decode_standard(image: &[u8], schema: &TableSchema) -> Result<Vec<Cell>, RowE
                 let len = usize::from(cursor::u16(slot, 2)?);
                 if offset & 0x8000 != 0 {
                     Cell::Unavailable
+                } else if usize::from(offset) < fixed_len {
+                    // Variable data follows the fixed section, so the slot holds
+                    // bytes of some other type: the row predates this definition.
+                    return Err(RowError::SchemaMismatch(format!(
+                        "column {} points at byte {offset}, inside the {fixed_len}-byte \
+                         fixed section",
+                        column.name
+                    )));
                 } else {
                     decode_value(column, cursor::bytes(data, offset.into(), len)?)?
                 }

@@ -749,3 +749,111 @@ fn records_whose_log_file_is_only_in_the_archive_are_read() {
 
     sql("DROP TABLE E2E_ARCHIVE; COMMIT;");
 }
+
+impl Sink {
+    /// Waits for `count` events from `tables`, ignoring any others, then
+    /// checks that no more of theirs follow.
+    async fn expect_from(&self, tables: &[&str], count: usize) -> Vec<Value> {
+        let ours = |events: Vec<ChangeEvent>| -> Vec<Value> {
+            events
+                .into_iter()
+                .filter(|e| tables.contains(&e.metadata.table.as_str()))
+                .map(|e| json!([e.metadata.table, e.metadata.operation, e.before, e.after]))
+                .collect()
+        };
+        let start = Instant::now();
+        while ours(self.events().await).len() < count {
+            assert!(start.elapsed() < TIMEOUT, "got {:#?}", self.events().await);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        tokio::time::sleep(SETTLE).await;
+        let events = ours(self.events().await);
+        assert_eq!(events.len(), count, "{events:#?}");
+        events
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker"]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "the lock is only taken by other tests, each on its own thread"
+)]
+async fn a_reader_that_keeps_up_follows_recreated_tables_and_moved_partitions() {
+    stack();
+    // Taken before starting the service, which `sql_to_json` also starts.
+    let _writes = TESTDB_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    compose(&["up", "--detach", "--wait", "db2json"], "");
+    let sink = Sink::new();
+    let cleanup = "DROP TABLE IF EXISTS E2E_RC; DROP TABLE IF EXISTS E2E_RC_PART; \
+                   DROP TABLE IF EXISTS E2E_RC_NEW; DROP TABLE IF EXISTS E2E_RC_OLD; COMMIT;";
+    sql(cleanup);
+    sink.clear().await;
+
+    // Db2 gives the recreated table the old one's table ID, so only the drop
+    // and create records tell db2json to read its definition again.
+    sql(
+        "CREATE TABLE E2E_RC (ID INT NOT NULL, V INT) DATA CAPTURE CHANGES;
+         COMMIT;
+         INSERT INTO E2E_RC VALUES (1, 1);
+         COMMIT;",
+    );
+    assert_eq!(
+        sink.expect_from(&["E2E_RC"], 1).await,
+        [json!(["E2E_RC", "INSERT", null, {"ID": 1, "V": 1}])]
+    );
+    sink.clear().await;
+    sql("DROP TABLE E2E_RC;
+         COMMIT;
+         CREATE TABLE E2E_RC (ID INT NOT NULL, V VARCHAR(10)) DATA CAPTURE CHANGES;
+         COMMIT;
+         INSERT INTO E2E_RC VALUES (2, 'new');
+         COMMIT;");
+    assert_eq!(
+        sink.expect_from(&["E2E_RC"], 1).await,
+        [json!(["E2E_RC", "INSERT", null, {"ID": 2, "V": "new"}])]
+    );
+
+    // An attached table becomes a partition under the same table ID, and a
+    // detached partition becomes a table. Changes made through the partitioned
+    // table carry its name.
+    sink.clear().await;
+    sql(
+        "CREATE TABLE E2E_RC_PART (ID INT NOT NULL) PARTITION BY RANGE (ID) \
+         (PARTITION P1 STARTING 1 ENDING 100, PARTITION P2 STARTING 101 ENDING 200) \
+         DATA CAPTURE CHANGES;
+         CREATE TABLE E2E_RC_NEW (ID INT NOT NULL) DATA CAPTURE CHANGES;
+         COMMIT;
+         INSERT INTO E2E_RC_PART VALUES (1);
+         INSERT INTO E2E_RC_NEW VALUES (201);
+         COMMIT;",
+    );
+    assert_eq!(
+        sink.expect_from(&["E2E_RC_PART", "E2E_RC_NEW"], 2).await,
+        [
+            json!(["E2E_RC_PART", "INSERT", null, {"ID": 1}]),
+            json!(["E2E_RC_NEW", "INSERT", null, {"ID": 201}]),
+        ]
+    );
+    sink.clear().await;
+    sql(
+        "ALTER TABLE E2E_RC_PART ATTACH PARTITION P3 STARTING 201 ENDING 300 FROM E2E_RC_NEW;
+         COMMIT;
+         SET INTEGRITY FOR E2E_RC_PART IMMEDIATE CHECKED;
+         COMMIT;
+         INSERT INTO E2E_RC_PART VALUES (202);
+         COMMIT;
+         ALTER TABLE E2E_RC_PART DETACH PARTITION P1 INTO E2E_RC_OLD;
+         COMMIT;
+         INSERT INTO E2E_RC_PART VALUES (150);
+         COMMIT;",
+    );
+    assert_eq!(
+        sink.expect_from(&["E2E_RC_PART", "E2E_RC_NEW"], 2).await,
+        [
+            json!(["E2E_RC_PART", "INSERT", null, {"ID": 202}]),
+            json!(["E2E_RC_PART", "INSERT", null, {"ID": 150}]),
+        ]
+    );
+    sql(cleanup);
+}

@@ -1193,6 +1193,179 @@ fn no_capture_has_a_change_to_a_catalog_table() {
     }
 }
 
+/// `[table, operation, before, after, unavailable columns]` for each event of
+/// `tables` in the `db2-12.1-alter` capture, in delivery order.
+fn alter_changes(tables: &[&str]) -> Vec<Value> {
+    events_from("db2-12.1-alter", tables)
+        .iter()
+        .map(|e| {
+            json!([
+                e.metadata.table,
+                e.metadata.operation,
+                e.before,
+                e.after,
+                e.metadata.unavailable_columns
+            ])
+        })
+        .collect()
+}
+
+/// The error a replay of `db2-12.1-alter` stops with when it lets `table` through.
+fn alter_mismatch(table: &str) -> String {
+    let (_, result) = replay_allowing("db2-12.1-alter", &[table], &[]);
+    let error = result.unwrap_err();
+    let mismatch = error
+        .chain()
+        .find_map(|e| e.downcast_ref::<db2json::parser::dms_row::RowError>())
+        .unwrap_or_else(|| panic!("not a row error: {error:#}"));
+    assert!(
+        matches!(
+            mismatch,
+            db2json::parser::dms_row::RowError::SchemaMismatch(_)
+        ),
+        "{mismatch}"
+    );
+    format!("{error:#}")
+}
+
+#[test]
+fn not_logged_lobs_stored_in_the_row_decode_and_others_are_flagged() {
+    // NOT LOGGED leaves out the LOB storage object, not the row. A value short
+    // enough to live in the row is logged with it; a longer one is not.
+    let expected = json!([
+        ["A_NLLOB", "INSERT", null, {"ID": 1, "C": "not logged", "B": "0102"}, []],
+        ["A_NLLOB", "INSERT", null, {"ID": 2, "C": null, "B": null}, []],
+        [
+            "A_NLLOB", "UPDATE",
+            {"ID": 1, "C": "not logged", "B": "0102"},
+            {"ID": 1, "C": "changed", "B": "0102"},
+            []
+        ],
+        ["A_NLINL", "INSERT", null, {"ID": 1, "C": "short"}, []],
+        ["A_NLINL", "INSERT", null, {"ID": 2, "C": null}, ["C"]],
+    ]);
+    assert_eq!(
+        Value::from(alter_changes(&["A_NLLOB", "A_NLINL"])),
+        expected
+    );
+}
+
+#[test]
+fn rows_decode_across_value_compression_switched_on_and_off() {
+    // The saved catalog is from after DEACTIVATE, so the rows written while
+    // value compression was on are read with a definition that no longer has
+    // it. Each row's format byte decides, not the catalog.
+    let expected = json!([
+        ["A_VC", "INSERT", null, {"ID": 1, "V": "before", "D": 0}, []],
+        ["A_VC", "INSERT", null, {"ID": 2, "V": "before", "D": 5}, []],
+        ["A_VC", "INSERT", null, {"ID": 3, "V": "after", "D": 0}, []],
+        ["A_VC", "INSERT", null, {"ID": 4, "V": null, "D": 7}, []],
+        ["A_VC", "UPDATE", {"ID": 1, "V": "before", "D": 0}, {"ID": 1, "V": "upd", "D": 0}, []],
+        ["A_VC", "DELETE", {"ID": 2, "V": "before", "D": 5}, null, []],
+        ["A_VC", "INSERT", null, {"ID": 5, "V": "off", "D": 0}, []],
+        ["A_VC", "UPDATE", {"ID": 3, "V": "after", "D": 0}, {"ID": 3, "V": "upd2", "D": 0}, []],
+        ["A_VC", "DELETE", {"ID": 4, "V": null, "D": 7}, null, []],
+    ]);
+    assert_eq!(Value::from(alter_changes(&["A_VC"])), expected);
+}
+
+#[test]
+fn a_row_from_before_a_dropped_column_stops_when_read_behind_the_log() {
+    let error = alter_mismatch("A_DROPCOL");
+    assert!(error.contains("DB2INST1.A_DROPCOL"), "{error}");
+}
+
+#[test]
+fn a_row_from_a_dropped_table_of_another_shape_stops_instead_of_meeting_its_successor() {
+    // Each table was dropped and created again under the same table ID, so the
+    // old row meets the new definition. A_RECREATE's old INT would otherwise read
+    // as an empty VARCHAR.
+    for (table, reason) in [
+        (
+            "A_SAMESHAPE",
+            "column W ends at byte 10 of a 9-byte fixed section",
+        ),
+        (
+            "A_RECREATE",
+            "column V points at byte 1, inside the 9-byte fixed section",
+        ),
+    ] {
+        let error = alter_mismatch(table);
+        assert!(error.contains(&format!("DB2INST1.{table}")), "{error}");
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn a_recreated_table_reuses_the_table_id_and_both_ddl_records_mark_it_altered() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/db2-12.1-alter");
+    let log = std::fs::read(dir.join("log.bin")).unwrap();
+    let table = db2json::parser::TableId {
+        tablespace: 2,
+        object: 18,
+    };
+    let bodies: Vec<_> = db2json::parser::records(&log)
+        .map(|r| r.unwrap().body)
+        .filter_map(|body| match body {
+            db2json::parser::Body::Rows { table: t, .. } if t == table => Some("rows"),
+            db2json::parser::Body::TableAltered(t) if t == table => Some("altered"),
+            _ => None,
+        })
+        .collect();
+    // Create, a row, drop, create, a row: a reader that keeps up reloads the
+    // definition between the two rows.
+    assert_eq!(bodies, ["altered", "rows", "altered", "altered", "rows"]);
+}
+
+#[test]
+fn attaching_and_detaching_a_partition_marks_its_object_altered() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/db2-12.1-alter");
+    let log = std::fs::read(dir.join("log.bin")).unwrap();
+    let bodies = |object| {
+        let table = db2json::parser::TableId {
+            tablespace: 2,
+            object,
+        };
+        db2json::parser::records(&log)
+            .map(|r| r.unwrap().body)
+            .filter_map(|body| match body {
+                db2json::parser::Body::Rows { table: t, changes } if t == table => {
+                    Some(format!("rows {}", changes.len()))
+                }
+                db2json::parser::Body::TableAltered(t) if t == table => Some("altered".into()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // A_PART_NEW, attached as partition P3: its create and its row. The attach
+    // logs a 122 (as for a rename) and an update (163) of a Db2 bookkeeping row,
+    // then a second transaction with another such update. Then the insert and
+    // the update made through A_PART. The bookkeeping rows give no events.
+    assert_eq!(
+        bodies(21),
+        [
+            "altered", "rows 1", "altered", "rows 1", "rows 1", "rows 1", "rows 1"
+        ]
+    );
+    // Partition P1, detached into A_PART_OLD: its create and its row. The
+    // DETACH statement's own transaction logs nothing we read; the asynchronous
+    // transaction that completes it logs the 122 and a bookkeeping update.
+    assert_eq!(bodies(19), ["altered", "rows 1", "altered", "rows 1"]);
+}
+
+#[test]
+fn insert_from_a_select_logs_one_insert_per_row() {
+    // Neither table makes Db2 12.1 write an "insert multiple records" (167).
+    let ids = |table| {
+        alter_changes(&[table])
+            .iter()
+            .map(|c| c[3]["ID"].as_i64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids("A_BULK"), [101, 102, 201, 202]);
+    assert_eq!(ids("A_APPEND"), [101, 102, 201, 202, 1000, 1001, 1002]);
+}
+
 mod restart {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
