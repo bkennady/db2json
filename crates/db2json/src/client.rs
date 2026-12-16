@@ -323,7 +323,7 @@ impl Client {
                 ffi::SQLU_RLOG_DB_NOT_READABLE => {
                     ": the database uses circular logging; set LOGARCHMETH1 and take a backup"
                 }
-                // The tokens name the missing file.
+                // The tokens usually name the missing file, but not always.
                 ffi::SQLU_RLOG_EXTENT_REQUIRED => {
                     ": a log file it needs is in neither the log path nor the archive; \
                      restore it there. If it is lost, so are the changes in it: to go on \

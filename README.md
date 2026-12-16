@@ -98,8 +98,8 @@ no `TABLES`, that covers every table outside Db2's own `SYS*` schemas.
 
 On first start db2json reads the log once at the start position before saving it, so a
 `START_FROM` that Db2 cannot read stops db2json without being saved. A saved position whose
-log file has been deleted stops db2json naming the file, and the checkpoint stays where it
-was.
+log file has been deleted stops db2json naming the position and, usually, the file, and the
+checkpoint stays where it was.
 
 **HTTP** batches are POSTed as `application/x-ndjson`. Any 2xx accepts the whole batch.
 Network errors, 408, 429 and 5xx are retried with backoff. Anything else, including a
@@ -192,6 +192,9 @@ row it was. Only the 12.1 capture shows this case.
   `LOAD ... INSERT` has been captured so far; other `LOAD` modes may log differently.
 - **First start:** transactions already open are delivered without their earlier changes.
 - **Moves between partitions or MDC cells** arrive as `DELETE` plus `INSERT`.
+- **Rows Db2 writes for a statement**, by a trigger, an `ON DELETE` cascade, system-period
+  history or `REFRESH TABLE`, arrive as ordinary events in that statement's transaction. They
+  are not marked as such.
 - **`TRUNCATE`** of a partitioned table emits one event per partition.
 - **Schema changes:** let db2json catch up before dropping a column or table. Otherwise it may
   stop on a dropped column, or skip a dropped table's changes with a warning. A changed

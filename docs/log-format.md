@@ -72,7 +72,7 @@ the 34 bytes that follow. Nothing after the DMS header can be read, so db2json r
 
 | Start | Result |
 |---|---|
-| `1:1`, whose file `S0000000.LOG` is in neither the log path nor the archive | SQL2657N, tokens `S0000000.LOG 0`. Db2 does not move forward to the oldest file it has |
+| `1:1`, whose file `S0000000.LOG` is in neither the log path nor the archive | SQL2657N, tokens `S0000000.LOG 0`. Once, while another session ran `ARCHIVE LOG`, the token was `65535` instead, so the file name cannot be relied on. Db2 does not move forward to the oldest file it has |
 | `0:0` or `1:0` | SQL2650N, tokens `piStartLRI db2ReadLog 4` |
 | Any, on a database with `LOGARCHMETH1` and `LOGARCHMETH2` `OFF` | SQL2651N, no tokens. `DB2READLOG_QUERY` fails the same way |
 
@@ -146,8 +146,10 @@ documents but no capture has shown, such as 137 (update partition state), 171 (c
 version) and 211 (start of out-of-row data) in normal records, and 108, 172 and 212 in
 compensation records. In compensation records, 104, 115, 119, 123 and 170 (undo add, alter and
 drop column, and rename) mark the table altered. **Observed** in every capture: normal records
-carry only 102, 113, 124 and 161–165, and compensation records only 110–112
-(`replay::every_captured_data_manager_record_is_one_we_know`). Function 211 does appear,
+carry only 102, 113, 122, 124 and 161–165, and compensation records only 110–112
+(`replay::every_captured_data_manager_record_is_one_we_know`). `RENAME TABLE` writes a 122
+for the table (`replay::a_rename_is_logged_and_marks_the_table_altered`); the new name is not
+in it, so db2json reads it from the catalog again (`e2e_cdc::sql_to_json`). Function 211 does appear,
 but only in type `0x0055` records, which are ignored.
 
 DOM functions used are 4 (drop), 11 (truncate), 12 (not logged initially), 35 (reorg) and
@@ -158,6 +160,25 @@ so far made Db2 12.1 write them.
 
 **Observed:** in function 124, the 8 bytes at offset 6 say which attributes changed and the
 8 at 14 hold their new values. Bit 0 of each is `DATA CAPTURE CHANGES`.
+
+**Observed** in every capture: in a row change (161–165), the 2 bytes at body offset 6 are
+flags that say why Db2 wrote the row. db2json does not read them.
+
+| Value | Seen on | Capture |
+|---|---|---|
+| `0x0000` | rows the statement changed itself | all |
+| `0x1000` | 161 and 163 from `ON DELETE CASCADE` and `SET NULL` | `db2-12.1-keys` |
+| `0x8000` | the 161 and 162 (or 164 and 165) of a row moved to another partition or MDC cell | `db2-12.1`, `db2-12.1-keys`, `db2-11.5` |
+| `0x2000` | 162 by an `AFTER INSERT` trigger | `db2-12.1-derived` |
+| `0x0400` | 162 into a system-period history table | `db2-12.1-derived` |
+| `0x4000` | 161 and 162 by `REFRESH TABLE` of an MQT | `db2-12.1-derived` |
+| `0x0002` | 162 and 163 on a `COMPRESS YES` table, in Db2 11.5.9 only | `db2-11.5` |
+
+These rows are ordinary changes to their table, logged in the statement's transaction, and
+db2json emits them like any other (`replay::rows_a_trigger_writes_are_ordinary_changes_in_the_statements_transaction`,
+`replay::system_period_history_rows_are_ordinary_inserts`,
+`replay::an_mqt_refresh_is_ordinary_deletes_and_inserts`). IBM documents none of these values;
+each meaning rests on one workload, so they are not put in events.
 
 **Observed** (`tests/fixtures/db2-12.1-keys`): an update that moves a row to another range
 partition is a 161 against the old partition's object and a 162 against the new one's, in the

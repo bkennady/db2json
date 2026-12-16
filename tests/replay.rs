@@ -1065,3 +1065,329 @@ fn the_commit_position_orders_transactions_that_started_in_the_other_order() {
     assert!(events[0].metadata.lri > events[1].metadata.lri);
     assert!(events[0].metadata.commit_lri.unwrap() < events[1].metadata.commit_lri.unwrap());
 }
+
+/// `[table, operation, before, after]` for each event of `tables` in the
+/// `db2-12.1-derived` capture, without the generated period columns, whose
+/// values change with every capture.
+fn derived_changes(tables: &[&str]) -> Vec<Value> {
+    let strip = |row: &Option<serde_json::Map<String, Value>>| {
+        row.as_ref().map(|row| {
+            let mut row = row.clone();
+            row.retain(|name, _| !["SYS_START", "SYS_END", "TX_START"].contains(&name.as_str()));
+            row
+        })
+    };
+    events_from("db2-12.1-derived", tables)
+        .iter()
+        .map(|e| {
+            json!([
+                e.metadata.table,
+                e.metadata.operation,
+                strip(&e.before),
+                strip(&e.after)
+            ])
+        })
+        .collect()
+}
+
+/// Commit positions of `tables`' events in the `db2-12.1-derived` capture.
+fn derived_commits(tables: &[&str]) -> Vec<Lri> {
+    events_from("db2-12.1-derived", tables)
+        .iter()
+        .map(|e| e.metadata.commit_lri.unwrap())
+        .collect()
+}
+
+#[test]
+fn rows_a_trigger_writes_are_ordinary_changes_in_the_statements_transaction() {
+    assert_eq!(
+        derived_changes(&["D_SRC", "D_AUDIT"]),
+        [
+            json!(["D_SRC", "INSERT", null, {"ID": 1, "V": "a"}]),
+            json!(["D_AUDIT", "INSERT", null, {"SRC_ID": 1, "ACTION": "I"}]),
+            json!(["D_SRC", "INSERT", null, {"ID": 2, "V": "b"}]),
+            json!(["D_AUDIT", "INSERT", null, {"SRC_ID": 2, "ACTION": "I"}]),
+        ]
+    );
+    let commits = derived_commits(&["D_SRC", "D_AUDIT"]);
+    assert!(commits.iter().all(|c| *c == commits[0]), "{commits:?}");
+}
+
+#[test]
+fn system_period_history_rows_are_ordinary_inserts() {
+    assert_eq!(
+        derived_changes(&["D_POLICY", "D_POLICY_HIST"]),
+        [
+            json!(["D_POLICY", "INSERT", null, {"ID": 1, "V": 10}]),
+            json!(["D_POLICY", "UPDATE", {"ID": 1, "V": 10}, {"ID": 1, "V": 20}]),
+            json!(["D_POLICY_HIST", "INSERT", null, {"ID": 1, "V": 10}]),
+            json!(["D_POLICY", "DELETE", {"ID": 1, "V": 20}, null]),
+            json!(["D_POLICY_HIST", "INSERT", null, {"ID": 1, "V": 20}]),
+        ]
+    );
+    // Each history row commits with the change that wrote it.
+    let commits = derived_commits(&["D_POLICY", "D_POLICY_HIST"]);
+    assert_eq!(commits[1], commits[2]);
+    assert_eq!(commits[3], commits[4]);
+}
+
+#[test]
+fn an_mqt_refresh_is_ordinary_deletes_and_inserts() {
+    assert_eq!(
+        derived_changes(&["D_MQT"]),
+        [
+            json!(["D_MQT", "INSERT", null, {"G": 1, "N": 2}]),
+            json!(["D_MQT", "INSERT", null, {"G": 2, "N": 1}]),
+            // The second refresh replaces every row, changed or not.
+            json!(["D_MQT", "DELETE", {"G": 1, "N": 2}, null]),
+            json!(["D_MQT", "DELETE", {"G": 2, "N": 1}, null]),
+            json!(["D_MQT", "INSERT", null, {"G": 1, "N": 2}]),
+            json!(["D_MQT", "INSERT", null, {"G": 2, "N": 2}]),
+        ]
+    );
+}
+
+#[test]
+fn a_rename_is_logged_and_marks_the_table_altered() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/db2-12.1-derived");
+    let log = std::fs::read(dir.join("log.bin")).unwrap();
+    // D_NEW, as the catalog was saved after the rename.
+    let table = db2json::parser::TableId {
+        tablespace: 2,
+        object: 12,
+    };
+    let bodies: Vec<_> = db2json::parser::records(&log)
+        .map(|r| r.unwrap().body)
+        .filter_map(|body| match body {
+            db2json::parser::Body::Rows { table: t, .. } if t == table => Some("rows"),
+            db2json::parser::Body::TableAltered(t) if t == table => Some("altered"),
+            _ => None,
+        })
+        .collect();
+    // The create, a row, the rename, a row.
+    assert_eq!(bodies, ["altered", "rows", "altered", "rows"]);
+}
+
+#[test]
+fn no_capture_has_a_change_to_a_catalog_table() {
+    // Table space 0 is SYSCATSPACE. Catalog tables never have DATA CAPTURE
+    // CHANGES, so with the filter on Db2 returns none of their changes, even
+    // for the DDL in these workloads.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    for dir in std::fs::read_dir(&root).unwrap() {
+        let dir = dir.unwrap().path();
+        let log = std::fs::read(dir.join("log.bin")).unwrap();
+        for record in db2json::parser::records(&log) {
+            let table = match record.unwrap().body {
+                db2json::parser::Body::Rows { table, .. }
+                | db2json::parser::Body::Undo { table, .. }
+                | db2json::parser::Body::Truncate(table)
+                | db2json::parser::Body::TableAltered(table)
+                | db2json::parser::Body::Gap { table, .. } => table,
+                db2json::parser::Body::Commit { .. }
+                | db2json::parser::Body::Abort
+                | db2json::parser::Body::Ignored => continue,
+            };
+            assert_ne!(table.tablespace, 0, "{}", dir.display());
+        }
+    }
+}
+
+mod restart {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use db2json::checkpoint::{CheckpointStore, Position};
+    use db2json::decode::{Decoder, OnDecodeError, TableFilter};
+    use db2json::event::ChangeEvent;
+    use db2json::gaps::IgnoredGaps;
+    use db2json::lri::Lri;
+    use db2json::parser::TableId;
+    use db2json::pipeline::{self, LogSource, Options, Read};
+    use db2json::replay::SavedCatalog;
+    use db2json::schema::{Catalog, SchemaCache, TableSchema};
+    use db2json::sink::{EventSink, SinkError};
+    use db2json::topology::Topology;
+    use db2json::tx_buffer::SpillConfig;
+
+    use super::*;
+
+    /// A saved capture served as a live log: the first read returns every record
+    /// from its start position on; the next finds the end of the log and asks the
+    /// run to stop.
+    struct CaptureLog {
+        log: Vec<u8>,
+        catalog: SavedCatalog,
+        stop: Arc<AtomicBool>,
+        read_once: bool,
+    }
+
+    impl CaptureLog {
+        fn new(fixture: &str, stop: Arc<AtomicBool>) -> Self {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures")
+                .join(fixture);
+            Self {
+                log: std::fs::read(dir.join("log.bin")).unwrap(),
+                catalog: serde_json::from_slice(&std::fs::read(dir.join("catalog.json")).unwrap())
+                    .unwrap(),
+                stop,
+                read_once: false,
+            }
+        }
+    }
+
+    impl Catalog for CaptureLog {
+        fn load(&mut self, id: TableId) -> anyhow::Result<Option<TableSchema>> {
+            self.catalog.load(id)
+        }
+    }
+
+    impl LogSource for CaptureLog {
+        fn read(&mut self, from: Lri, buf: &mut Vec<u8>) -> anyhow::Result<Read> {
+            buf.clear();
+            if std::mem::replace(&mut self.read_once, true) {
+                self.stop.store(true, Ordering::Relaxed);
+                return Ok(Read {
+                    next: from,
+                    at_end: true,
+                });
+            }
+            // Each record is its 56-byte prefix, whose type 1 LRI parts are at 8
+            // and 16, then the record, whose length is its first 4 bytes.
+            let mut at = 0;
+            let mut last = from;
+            while at < self.log.len() {
+                let u64_at = |i: usize| u64::from_le_bytes(self.log[i..i + 8].try_into().unwrap());
+                let len = u32::from_le_bytes(self.log[at + 56..at + 60].try_into().unwrap());
+                let end = at + 56 + len as usize;
+                let lri = Lri::new(u64_at(at + 8), u64_at(at + 16));
+                if lri >= from {
+                    buf.extend_from_slice(&self.log[at..end]);
+                    last = Lri::new(lri.part1, lri.part2 + 1);
+                }
+                at = end;
+            }
+            Ok(Read {
+                next: last,
+                at_end: false,
+            })
+        }
+    }
+
+    /// Accepts `limit` events, then fails as a receiver that went away would.
+    struct FailingSink {
+        accepted: Arc<Mutex<Vec<ChangeEvent>>>,
+        limit: usize,
+    }
+
+    #[async_trait]
+    impl EventSink for FailingSink {
+        async fn send_batch(&mut self, events: &[ChangeEvent]) -> Result<(), SinkError> {
+            let mut accepted = self.accepted.lock().unwrap();
+            if accepted.len() + events.len() > self.limit {
+                return Err(SinkError::Failed(anyhow::anyhow!("receiver went away")));
+            }
+            accepted.extend_from_slice(events);
+            Ok(())
+        }
+    }
+
+    /// Runs the pipeline over a capture from its checkpoint, or from the
+    /// start, with a sink that takes `limit` events. Returns what it accepted.
+    fn run_capture(
+        fixture: &str,
+        table: &str,
+        checkpoint: &Path,
+        limit: usize,
+    ) -> (Vec<ChangeEvent>, anyhow::Result<()>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut source = CaptureLog::new(fixture, stop.clone());
+        let checkpoints = CheckpointStore::new(checkpoint, source.catalog.database.clone());
+        let start = checkpoints.load().unwrap().unwrap_or(Position {
+            restart: Lri::new(0, 1),
+            committed: None,
+        });
+        let decoder = Decoder {
+            database: source.catalog.database.clone(),
+            filter: TableFilter::parse(&[format!("DB2INST1.{table}")]).unwrap(),
+            on_error: OnDecodeError::Halt,
+            ignore_gaps: IgnoredGaps::default(),
+            schemas: SchemaCache::default(),
+            topology: Topology::SingleMember,
+        };
+        let accepted = Arc::new(Mutex::new(Vec::new()));
+        let sink = FailingSink {
+            accepted: accepted.clone(),
+            limit,
+        };
+        let options = Options {
+            poll_interval: std::time::Duration::ZERO,
+            batch_size: 1,
+            spill: SpillConfig::default(),
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let result = pipeline::run(
+            &runtime,
+            &mut source,
+            decoder,
+            Box::new(sink),
+            checkpoints,
+            start,
+            &options,
+            &stop,
+        );
+        let accepted = accepted.lock().unwrap().clone();
+        (accepted, result)
+    }
+
+    fn keys(events: &[ChangeEvent]) -> Vec<Value> {
+        events
+            .iter()
+            .map(|e| {
+                json!([
+                    e.metadata.operation,
+                    e.before.as_ref().map(|r| &r["ID"]),
+                    e.after.as_ref().map(|r| &r["ID"])
+                ])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_restart_in_the_middle_of_a_primary_key_update_sends_all_of_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoint = dir.path().join("checkpoint.json");
+        // Three inserts, then one statement that changes all three keys. The
+        // receiver goes away after the first of the three updates.
+        let (first, result) = run_capture("db2-12.1-derived", "D_PK", &checkpoint, 4);
+        assert!(result.is_err());
+        assert_eq!(
+            keys(&first),
+            [
+                json!(["INSERT", null, 1]),
+                json!(["INSERT", null, 2]),
+                json!(["INSERT", null, 3]),
+                json!(["UPDATE", 1, 101]),
+            ]
+        );
+
+        // After the restart the update transaction comes again from its first
+        // row, the inserts do not, and the row sent twice is the same both times.
+        let (second, result) = run_capture("db2-12.1-derived", "D_PK", &checkpoint, usize::MAX);
+        result.unwrap();
+        assert_eq!(
+            keys(&second),
+            [
+                json!(["UPDATE", 1, 101]),
+                json!(["UPDATE", 2, 102]),
+                json!(["UPDATE", 3, 103]),
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&first[3]).unwrap(),
+            serde_json::to_value(&second[0]).unwrap()
+        );
+    }
+}
