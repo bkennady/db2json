@@ -142,14 +142,14 @@ Component 1 is DMS, for row changes. Component 4 is DOM, for whole objects.
 
 Any other DMS function, in a normal or a compensation record, is a gap of kind
 `unknown_record` in its table, and a warning names the function. That includes functions IBM
-documents but no capture has shown, such as 137 (update partition state), 171 (changing row
-version) and 211 (start of out-of-row data) in normal records, and 108, 172 and 212 in
+documents but no capture has shown in a normal record, such as 137 (update partition state),
+171 (changing row version) and 211 (start of out-of-row data), and 108, 172 and 212 in
 compensation records. In compensation records, 104, 115, 119, 123 and 170 (undo add, alter and
 drop column, and rename) mark the table altered. **Observed** in every capture: normal records
-carry only 102, 113, 122, 124 and 161–165, and compensation records only 110–112
+carry only 102, 113, 122, 124, 161–165 and 169, and compensation records only 110–112
 (`replay::every_captured_data_manager_record_is_one_we_know`). `RENAME TABLE` writes a 122
 for the table (`replay::a_rename_is_logged_and_marks_the_table_altered`); the new name is not
-in it, so db2json reads it from the catalog again (`e2e_cdc::sql_to_json`). Function 211 does appear,
+in it, so db2json reads it from the catalog again (`e2e_cdc::sql_to_json`). Functions 137 and 211 do appear,
 but only in type `0x0055` records, which are ignored.
 
 DOM functions used are 4 (drop), 11 (truncate), 12 (not logged initially), 35 (reorg) and
@@ -159,7 +159,34 @@ the rows changed in that transaction. 167 and 168 are implemented from the docum
 so far made Db2 12.1 write them.
 
 **Observed:** in function 124, the 8 bytes at offset 6 say which attributes changed and the
-8 at 14 hold their new values. Bit 0 of each is `DATA CAPTURE CHANGES`.
+8 at 14 hold their new values. Bit 0 of each is `DATA CAPTURE CHANGES`. **Observed**
+(`tests/fixtures/db2-12.1-alter`): `ACTIVATE VALUE COMPRESSION` changes `0x2010` to `0x2010`,
+and `DEACTIVATE` changes `0x10` to 0, so bit `0x10` is value compression. `APPEND ON` changes
+`0x10000` to `0x10000`. Attaching a partition sets `0x1002` on the attached object, then
+`SET INTEGRITY` clears `0x2`; completing a detach clears `0x1000` on the detached one. db2json
+reads only bit 0. Rows carry their own format (see [Rows](#rows)), so a change of value
+compression needs nothing from the catalog
+(`replay::rows_decode_across_value_compression_switched_on_and_off`).
+
+**Observed** (`tests/fixtures/db2-12.1-alter`):
+
+- `ALTER TABLE ... DROP COLUMN` writes a 169 for the table, among updates of Db2 bookkeeping
+  rows (format 0). The `REORG` it needs writes DOM 35.
+- A table dropped and created again gets the **same table ID** as the old one, and so does
+  each table created after it. DOM 4 and DOM 101 mark the table altered
+  (`replay::a_recreated_table_reuses_the_table_id_and_both_ddl_records_mark_it_altered`), so a
+  reader that keeps up reloads the definition in between. One that is behind meets the old
+  rows with the new definition; see [Standard format](#standard-format) for what catches it.
+- `ATTACH PARTITION` keeps the attached table's ID for the new partition. Its transaction logs
+  a 124, a 137 in a `0x0055` record, a 122 and an update of a bookkeeping row, against that ID;
+  `SET INTEGRITY` logs a second 124 and bookkeeping update. `DETACH PARTITION` keeps the
+  partition's ID for the new table, and is two transactions: the statement's own logs only a
+  137 in a `0x0055` record, and the asynchronous one that completes it logs a 124, a 137 in
+  a `0x0055`, a 122 and a bookkeeping update. Either way the 122 marks the object altered
+  (`replay::attaching_and_detaching_a_partition_marks_its_object_altered`,
+  `e2e_cdc::a_reader_that_keeps_up_follows_recreated_tables_and_moved_partitions`). Behind
+  the log, the saved or live catalog gives rows from before the move the table's later name.
+- `INSERT ... SELECT`, also into an `APPEND ON` table, logs one 162 per row. Still no 167.
 
 **Observed** in every capture: in a row change (161–165), the 2 bytes at body offset 6 are
 flags that say why Db2 wrote the row. db2json does not read them.
@@ -239,6 +266,13 @@ there in column order, plus a null indicator byte (0 or 1) if it is nullable. Va
 columns use a 4-byte slot: the offset of the data from the start of the fixed section, then
 its length. An offset with bit `0x8000` set means the data is outside the row.
 
+**Observed** in every capture: the offset of variable-length data is never inside the fixed
+section. A row whose offset points there was written under another definition: in
+`tests/fixtures/db2-12.1-alter` an `INT` column of a dropped table, read as the `VARCHAR`
+slot of the table created in its place, has offset 1 in a 9-byte fixed section. db2json
+stops on it with a schema mismatch, as it does when the slots do not add up to the fixed
+section length. Neither check catches a recreated table whose slots line up with the old.
+
 A row written before `ADD COLUMN` has a shorter fixed section, ending after the last column
 that existed. **Observed:** for such a row Db2 returns the default the column was *added*
 with, while `SYSCAT.COLUMNS.DEFAULT` shows the *current* one. So db2json reports the column
@@ -263,6 +297,12 @@ offset means the data is one attribute byte: `0x01` for null, `0x80` for the typ
 | `LONG VARCHAR`, `LONG VARGRAPHIC` | **Observed:** a variable-length slot pointing at a descriptor, never the value |
 | `CHAR(n CODEUNITS32)`, `GRAPHIC(n CODEUNITS32)` | **Observed:** 4 bytes reserved per character, padded with blanks |
 | LOB | `0x69` and 3 more bytes, then inline data; `0x80` alone for empty; otherwise a descriptor of where it is stored |
+
+**Observed** (`tests/fixtures/db2-12.1-alter`): a `NOT LOGGED` LOB short enough to be stored in
+the row is logged with the row like any other, also without `INLINE LENGTH`; `NOT LOGGED` only
+leaves the LOB storage object out of the log. A longer one is a descriptor, as for a logged LOB
+stored outside the row, and db2json lists it as unavailable
+(`replay::not_logged_lobs_stored_in_the_row_decode_and_others_are_flagged`).
 
 ## Catalog
 

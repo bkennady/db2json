@@ -196,9 +196,13 @@ row it was. Only the 12.1 capture shows this case.
   history or `REFRESH TABLE`, arrive as ordinary events in that statement's transaction. They
   are not marked as such.
 - **`TRUNCATE`** of a partitioned table emits one event per partition.
-- **Schema changes:** let db2json catch up before dropping a column or table. Otherwise it may
-  stop on a dropped column, or skip a dropped table's changes with a warning. A changed
-  table with the same physical layout as before cannot be detected, and may decode wrongly.
+- **Schema changes:** let db2json catch up before dropping a column or table, or attaching or
+  detaching a partition. Otherwise it may stop on a dropped column, or skip a dropped table's
+  changes with a warning. Db2 gives a table created after a drop the dropped table's ID, so
+  its old rows meet the new definition: db2json stops on them, unless the two layouts line up,
+  in which case they may decode wrongly. Rows written before an attach or detach carry the
+  table name from after it. A changed table with the same physical layout as before cannot be
+  detected, and may decode wrongly.
 
 ## Development
 
