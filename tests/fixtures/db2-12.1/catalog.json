@@ -1,0 +1,951 @@
+{
+  "database": "TESTDB",
+  "tables": [
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 256
+      },
+      "schema": "DB2INST1",
+      "name": "F_EXTENDED",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "A",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "B",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "C",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 4
+      },
+      "schema": "DB2INST1",
+      "name": "T_CMP",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "A",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "B",
+          "type": {
+            "char": {
+              "len": 40,
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 5
+      },
+      "schema": "DB2INST1",
+      "name": "T_CMP2",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "DT",
+          "type": "date",
+          "nullable": true
+        },
+        {
+          "name": "TS",
+          "type": {
+            "timestamp": {
+              "scale": 6
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "DF",
+          "type": "dec_float16",
+          "nullable": true
+        },
+        {
+          "name": "DC",
+          "type": {
+            "decimal": {
+              "precision": 9,
+              "scale": 2
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "VB",
+          "type": "var_binary",
+          "nullable": true
+        },
+        {
+          "name": "BO",
+          "type": "boolean",
+          "nullable": true
+        },
+        {
+          "name": "VG",
+          "type": "var_graphic",
+          "nullable": true
+        },
+        {
+          "name": "C",
+          "type": {
+            "char": {
+              "len": 10,
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 6
+      },
+      "schema": "DB2INST1",
+      "name": "F_TYPES",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "SI",
+          "type": "small_int",
+          "nullable": true
+        },
+        {
+          "name": "BI",
+          "type": "big_int",
+          "nullable": true
+        },
+        {
+          "name": "RE",
+          "type": "real",
+          "nullable": true
+        },
+        {
+          "name": "DO",
+          "type": "double",
+          "nullable": true
+        },
+        {
+          "name": "DC",
+          "type": {
+            "decimal": {
+              "precision": 15,
+              "scale": 4
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "DF",
+          "type": "dec_float16",
+          "nullable": true
+        },
+        {
+          "name": "DF34",
+          "type": "dec_float34",
+          "nullable": true
+        },
+        {
+          "name": "CH",
+          "type": {
+            "char": {
+              "len": 5,
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "VC",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "DT",
+          "type": "date",
+          "nullable": true
+        },
+        {
+          "name": "TM",
+          "type": "time",
+          "nullable": true
+        },
+        {
+          "name": "TS",
+          "type": {
+            "timestamp": {
+              "scale": 6
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "TS12",
+          "type": {
+            "timestamp": {
+              "scale": 12
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "TS0",
+          "type": {
+            "timestamp": {
+              "scale": 0
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "BO",
+          "type": "boolean",
+          "nullable": true
+        },
+        {
+          "name": "BN",
+          "type": {
+            "binary": {
+              "len": 4
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "VB",
+          "type": "var_binary",
+          "nullable": true
+        },
+        {
+          "name": "GR",
+          "type": {
+            "graphic": {
+              "len": 3
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "VG",
+          "type": "var_graphic",
+          "nullable": true
+        },
+        {
+          "name": "CB",
+          "type": {
+            "char": {
+              "len": 3,
+              "encoding": "binary"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 7
+      },
+      "schema": "DB2INST1",
+      "name": "F_VALUECOMP",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "A",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "B",
+          "type": {
+            "decimal": {
+              "precision": 7,
+              "scale": 2
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "C",
+          "type": {
+            "char": {
+              "len": 4,
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "D",
+          "type": "integer",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 8
+      },
+      "schema": "DB2INST1",
+      "name": "F_MOVED",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "A",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 9
+      },
+      "schema": "DB2INST1",
+      "name": "F_MDC",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": true
+        },
+        {
+          "name": "R",
+          "type": "integer",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 10
+      },
+      "schema": "DB2INST1",
+      "name": "F_PART",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "R",
+          "type": "integer",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 11
+      },
+      "schema": "DB2INST1",
+      "name": "F_PART",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "R",
+          "type": "integer",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 13
+      },
+      "schema": "DB2INST1",
+      "name": "F_LOB",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": true
+        },
+        {
+          "name": "C",
+          "type": {
+            "clob": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "B",
+          "type": "blob",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 14
+      },
+      "schema": "DB2INST1",
+      "name": "F_ALTER",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "A",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "N",
+          "type": "integer",
+          "nullable": true
+        },
+        {
+          "name": "M",
+          "type": "integer",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 15
+      },
+      "schema": "DB2INST1",
+      "name": "F_MORE",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "M",
+          "type": {
+            "decimal": {
+              "precision": 9,
+              "scale": 2
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "N",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "C32",
+          "type": {
+            "char": {
+              "len": 16,
+              "encoding": "utf8",
+              "chars": 4
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "G32",
+          "type": {
+            "graphic": {
+              "len": 6,
+              "chars": 3
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "LV",
+          "type": "long_field",
+          "nullable": true
+        },
+        {
+          "name": "LVG",
+          "type": "long_field",
+          "nullable": true
+        },
+        {
+          "name": "NAN1",
+          "type": "dec_float16",
+          "nullable": true
+        },
+        {
+          "name": "NAN2",
+          "type": "dec_float34",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 16
+      },
+      "schema": "DB2INST1",
+      "name": "F_CAPTURE",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 17
+      },
+      "schema": "DB2INST1",
+      "name": "F_TYPES2",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "NU",
+          "type": {
+            "decimal": {
+              "precision": 31,
+              "scale": 5
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "D31",
+          "type": {
+            "decimal": {
+              "precision": 31,
+              "scale": 0
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "FL",
+          "type": "real",
+          "nullable": true
+        },
+        {
+          "name": "FD",
+          "type": "double",
+          "nullable": true
+        },
+        {
+          "name": "VBD",
+          "type": {
+            "var_char": {
+              "encoding": "binary"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "NC",
+          "type": {
+            "char": {
+              "len": 12,
+              "encoding": "utf8",
+              "chars": 3
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "NV",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "DBC",
+          "type": "db_clob",
+          "nullable": true
+        },
+        {
+          "name": "NCL",
+          "type": {
+            "clob": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 18
+      },
+      "schema": "DB2INST1",
+      "name": "F_XML",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "X",
+          "type": "xml",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 19
+      },
+      "schema": "DB2INST1",
+      "name": "F_EDGES",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "SI",
+          "type": "small_int",
+          "nullable": true
+        },
+        {
+          "name": "I",
+          "type": "integer",
+          "nullable": true
+        },
+        {
+          "name": "BI",
+          "type": "big_int",
+          "nullable": true
+        },
+        {
+          "name": "DC",
+          "type": {
+            "decimal": {
+              "precision": 31,
+              "scale": 10
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "DT",
+          "type": "date",
+          "nullable": true
+        },
+        {
+          "name": "TM",
+          "type": "time",
+          "nullable": true
+        },
+        {
+          "name": "TS",
+          "type": {
+            "timestamp": {
+              "scale": 12
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "VC",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "VG",
+          "type": "var_graphic",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 20
+      },
+      "schema": "DB2INST1",
+      "name": "F_VCTYPES",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "DT",
+          "type": "date",
+          "nullable": true
+        },
+        {
+          "name": "TS",
+          "type": {
+            "timestamp": {
+              "scale": 6
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "DF",
+          "type": "dec_float16",
+          "nullable": true
+        },
+        {
+          "name": "VB",
+          "type": "var_binary",
+          "nullable": true
+        },
+        {
+          "name": "BO",
+          "type": "boolean",
+          "nullable": true
+        },
+        {
+          "name": "VG",
+          "type": "var_graphic",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 21
+      },
+      "schema": "DB2INST1",
+      "name": "F_WIDE",
+      "columns": [
+        {
+          "name": "V",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 22
+      },
+      "schema": "DB2INST1",
+      "name": "F_WIDEG",
+      "columns": [
+        {
+          "name": "G",
+          "type": "var_graphic",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 23
+      },
+      "schema": "DB2INST1",
+      "name": "F_SAVEPOINT",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "S",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 24
+      },
+      "schema": "DB2INST1",
+      "name": "F_MULTI_A",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "V",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "X",
+          "type": "integer",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 25
+      },
+      "schema": "DB2INST1",
+      "name": "F_MULTI_B",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "D",
+          "type": "date",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 26
+      },
+      "schema": "DB2INST1",
+      "name": "F_IL",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "S",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    }
+  ]
+}

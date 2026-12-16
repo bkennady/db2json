@@ -1,0 +1,57 @@
+{
+  "database": "LATIN1",
+  "tables": [
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 4
+      },
+      "schema": "DB2INST1",
+      "name": "L_TEXT",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "CH",
+          "type": {
+            "char": {
+              "len": 5,
+              "encoding": "latin1"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "VC",
+          "type": {
+            "var_char": {
+              "encoding": "latin1"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "CL",
+          "type": {
+            "clob": {
+              "encoding": "latin1"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "FB",
+          "type": {
+            "var_char": {
+              "encoding": "binary"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    }
+  ]
+}

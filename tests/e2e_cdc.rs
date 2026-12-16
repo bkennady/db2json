@@ -1,0 +1,246 @@
+//! Runs SQL against Db2 in Docker and checks what reaches the mock sink.
+//!
+//! ```sh
+//! cargo test --test e2e_cdc -- --ignored
+//! ```
+//!
+//! Builds and starts the stack in `docker/` if needed, and leaves it running.
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use db2json::event::{ChangeEvent, Operation};
+use serde_json::{Value, json};
+
+const TIMEOUT: Duration = Duration::from_secs(60);
+/// Long enough for a duplicate or a leaked rollback to show up.
+const SETTLE: Duration = Duration::from_secs(2);
+
+fn compose(args: &[&str], stdin: &str) -> String {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker/docker-compose.yml");
+    let mut child = Command::new("docker")
+        .args(["compose", "-f"])
+        .arg(file)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("docker is installed");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success(),
+        "docker compose {args:?} failed:\n{text}"
+    );
+    text
+}
+
+/// Runs statements in one session with autocommit off.
+fn sql(statements: &str) {
+    // The command line processor wants one statement per line.
+    let statements = statements.replace("; ", ";\n");
+    // -s stops at the first error; a lone warning (exit code 2) is fine.
+    let script = "cat > /tmp/e2e.$$ && db2 connect to TESTDB && db2 +c -stvf /tmp/e2e.$$; rc=$?; \
+                  rm -f /tmp/e2e.$$; db2 connect reset; [ $rc -lt 4 ]";
+    compose(
+        &["exec", "-T", "db2", "su", "-", "db2inst1", "-c", script],
+        &statements,
+    );
+}
+
+struct Sink {
+    http: reqwest::Client,
+    base: String,
+}
+
+impl Sink {
+    fn new() -> Self {
+        let port = std::env::var("SINK_PORT").unwrap_or_else(|_| "9090".into());
+        Self {
+            http: reqwest::Client::new(),
+            base: format!("http://127.0.0.1:{port}"),
+        }
+    }
+
+    async fn events(&self) -> Vec<ChangeEvent> {
+        let url = format!("{}/events", self.base);
+        let body = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        body.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// Waits for `count` events, then checks that no more follow.
+    async fn expect(&self, count: usize) -> Vec<ChangeEvent> {
+        let start = Instant::now();
+        while self.events().await.len() < count {
+            assert!(start.elapsed() < TIMEOUT, "got {:#?}", self.events().await);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        tokio::time::sleep(SETTLE).await;
+        let events = self.events().await;
+        assert_eq!(events.len(), count, "{events:#?}");
+        events
+    }
+
+    async fn clear(&self) {
+        self.http
+            .delete(format!("{}/events", self.base))
+            .send()
+            .await
+            .unwrap();
+    }
+
+    async fn fail_next(&self, n: u32) {
+        self.http
+            .post(format!("{}/fail?n={n}", self.base))
+            .send()
+            .await
+            .unwrap();
+    }
+}
+
+fn ids(events: &[ChangeEvent]) -> Vec<i64> {
+    let row = |e: &ChangeEvent| e.after.clone().or(e.before.clone()).unwrap();
+    events
+        .iter()
+        .map(|e| row(e)["ORDER_ID"].as_i64().unwrap())
+        .collect()
+}
+
+fn checkpoint() -> Value {
+    let text = compose(
+        &[
+            "exec",
+            "-T",
+            "db2json",
+            "cat",
+            "/var/lib/db2json/checkpoint.json",
+        ],
+        "",
+    );
+    serde_json::from_str(&text).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker; takes minutes on first run"]
+async fn sql_to_json() {
+    compose(
+        &[
+            "up",
+            "--detach",
+            "--build",
+            "--wait",
+            "--wait-timeout",
+            "900",
+        ],
+        "",
+    );
+    let sink = Sink::new();
+
+    // Wait for the pipeline to catch up with whatever ran before. The marker is
+    // different every run, so nothing left over can be mistaken for it.
+    let marker = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    sql(&format!(
+        "DELETE FROM ORDERS; INSERT INTO ORDERS VALUES ({marker}, 'MARKER', 0); COMMIT;"
+    ));
+    let start = Instant::now();
+    let is_marker = |e: &ChangeEvent| {
+        e.after.as_ref().is_some_and(|row| {
+            row.get("STATUS") == Some(&"MARKER".into())
+                && row.get("ORDER_ID") == Some(&marker.into())
+        })
+    };
+    while !sink.events().await.last().is_some_and(is_marker) {
+        assert!(start.elapsed() < TIMEOUT, "the marker row never arrived");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    sink.clear().await;
+
+    // Committed changes arrive in order; the rolled back one does not.
+    sql(include_str!("sql/workload.sql"));
+    let events = sink.expect(3).await;
+    let pending = json!({"ORDER_ID": 1001, "STATUS": "PENDING", "AMOUNT": "149.50"});
+    let shipped = json!({"ORDER_ID": 1001, "STATUS": "SHIPPED", "AMOUNT": "149.50"});
+    let changes: Vec<_> = events
+        .iter()
+        .map(|e| json!([e.metadata.operation, e.before, e.after]))
+        .collect();
+    assert_eq!(changes[0], json!(["INSERT", null, pending]));
+    assert_eq!(changes[1], json!(["UPDATE", pending, shipped]));
+    assert_eq!(changes[2], json!(["DELETE", shipped, null]));
+    assert!(events.is_sorted_by(|a, b| a.metadata.lri < b.metadata.lri));
+
+    // The checkpoint has moved past the last of them.
+    let committed = checkpoint()["committed_lri"].clone();
+    let committed: db2json::lri::Lri = serde_json::from_value(committed).unwrap();
+    assert!(committed > events[2].metadata.lri);
+
+    // Restart while one transaction is open and a later one has been delivered.
+    sink.clear().await;
+    let open = tokio::task::spawn_blocking(|| {
+        sql("INSERT INTO ORDERS VALUES (2001, 'OPEN', 1);
+             ! sleep 25;
+             INSERT INTO ORDERS VALUES (2002, 'OPEN', 2);
+             COMMIT;");
+    });
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    sql("INSERT INTO ORDERS VALUES (2003, 'QUICK', 3); COMMIT;");
+    assert_eq!(ids(&sink.expect(1).await), [2003]);
+    compose(&["restart", "db2json"], "");
+    open.await.unwrap();
+    assert_eq!(ids(&sink.expect(3).await), [2003, 2001, 2002]);
+
+    // An outage at the receiver delays events but neither loses nor repeats them.
+    sink.clear().await;
+    sink.fail_next(3).await;
+    sql("INSERT INTO ORDERS VALUES (3001, 'RETRY', 1); COMMIT;");
+    assert_eq!(ids(&sink.expect(1).await), [3001]);
+
+    // DDL and a change that depends on it, in the same transaction.
+    sink.clear().await;
+    sql(
+        "CREATE TABLE E2E_DDL (ORDER_ID INT NOT NULL) DATA CAPTURE CHANGES;
+         INSERT INTO E2E_DDL VALUES (1);
+         COMMIT;
+         ALTER TABLE E2E_DDL ADD COLUMN NOTE VARCHAR(20);
+         INSERT INTO E2E_DDL VALUES (2, 'new column');
+         COMMIT;",
+    );
+    let events = sink.expect(2).await;
+    assert_eq!(ids(&events), [1, 2]);
+    assert_eq!(events[1].after.as_ref().unwrap()["NOTE"], "new column");
+
+    // A column dropped while the service is running.
+    sink.clear().await;
+    sql("ALTER TABLE E2E_DDL DROP COLUMN NOTE;
+         COMMIT;
+         CALL SYSPROC.ADMIN_CMD('REORG TABLE E2E_DDL');
+         TRUNCATE TABLE E2E_DDL IMMEDIATE;
+         INSERT INTO E2E_DDL VALUES (3);
+         COMMIT;");
+    let events = sink.expect(2).await;
+    assert_eq!(events[0].metadata.operation, Operation::Truncate);
+    assert_eq!(
+        Value::from(events[1].after.clone().unwrap()),
+        json!({"ORDER_ID": 3})
+    );
+
+    sql("DROP TABLE E2E_DDL; DELETE FROM ORDERS; COMMIT;");
+}

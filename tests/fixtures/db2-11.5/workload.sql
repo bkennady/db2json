@@ -1,0 +1,2 @@
+-- The capture here comes from running ../db2-12.1/workload.sql, with the same setup,
+-- against Db2 11.5.9.0. The SQL is not repeated so that the two cannot drift apart.

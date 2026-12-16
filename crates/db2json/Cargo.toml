@@ -1,0 +1,40 @@
+[package]
+name = "db2json"
+description = "Change data capture for IBM Db2 LUW: reads the transaction log, emits JSON"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Live log reading. Needs IBM's headers at build time and libdb2.so at run time.
+db2 = ["dep:db2-sys"]
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+clap = { version = "4", features = ["derive", "env"] }
+db2-sys = { path = "../db2-sys", optional = true }
+encoding_rs = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "net", "io-util"] }
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[[test]]
+name = "replay"
+path = "../../tests/replay.rs"
+
+[[test]]
+name = "e2e_cdc"
+path = "../../tests/e2e_cdc.rs"
