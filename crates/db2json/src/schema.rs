@@ -1,7 +1,6 @@
-//! Table definitions, loaded from the Db2 catalog and cached.
+//! Table definitions, as the Db2 catalog has them.
 
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use std::fmt;
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -144,98 +143,71 @@ pub struct Column {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableSchema {
-    pub schema: String,
-    pub name: String,
+    #[serde(flatten)]
+    pub name: TableName,
     pub columns: Vec<Column>,
 }
 
-impl TableSchema {
-    pub fn qualified_name(&self) -> String {
-        format!("{}.{}", self.schema, self.name)
+/// A table's name, compared exactly.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TableName {
+    pub schema: String,
+    pub name: String,
+}
+
+impl fmt::Display for TableName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.schema, self.name)
     }
 }
 
-/// Where table definitions come from: a live database, or a saved capture.
+/// What the catalog says of a table ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Definition {
+    Table(TableSchema),
+    /// A table db2json cannot decode, such as one with an unsupported type.
+    Unreadable {
+        name: TableName,
+        reason: String,
+    },
+    /// No table has this ID (any more).
+    Gone,
+}
+
+impl Definition {
+    pub fn name(&self) -> Option<&TableName> {
+        match self {
+            Self::Table(table) => Some(&table.name),
+            Self::Unreadable { name, .. } => Some(name),
+            Self::Gone => None,
+        }
+    }
+}
+
+/// When a table was last altered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlteredTable {
+    pub id: TableId,
+    pub name: TableName,
+    /// `SYSCAT.TABLES.ALTER_TIME`, as Db2 writes it.
+    pub alter_time: String,
+}
+
+/// Most tables to pass to [`Catalog::load_all`] at once.
+pub const LOAD_BATCH: usize = 500;
+
+/// The live catalog.
 pub trait Catalog {
-    /// Returns `None` if no table has this ID (any more).
-    fn load(&mut self, id: TableId) -> anyhow::Result<Option<TableSchema>>;
-}
+    /// What the table is now. Waits for a transaction that is changing it.
+    fn load(&mut self, id: TableId) -> anyhow::Result<Definition>;
 
-#[derive(Default)]
-pub struct SchemaCache {
-    tables: HashMap<TableId, Option<TableSchema>>,
-}
-
-impl SchemaCache {
-    pub fn get(
-        &mut self,
-        id: TableId,
-        catalog: &mut dyn Catalog,
-    ) -> anyhow::Result<Option<&TableSchema>> {
-        let slot = match self.tables.entry(id) {
-            Entry::Occupied(slot) => return Ok(slot.into_mut().as_ref()),
-            Entry::Vacant(slot) => slot,
-        };
-        let schema = catalog.load(id)?;
-        match &schema {
-            Some(s) => tracing::debug!(table = s.qualified_name(), "loaded table definition"),
-            None => tracing::warn!(
-                tablespace = id.tablespace,
-                object = id.object,
-                "logged changes belong to a table that no longer exists; skipping them"
-            ),
-        }
-        Ok(slot.insert(schema).as_ref())
+    /// What each of `ids` is now, as `load` would say.
+    fn load_all(&mut self, ids: &[TableId]) -> anyhow::Result<Vec<(TableId, Definition)>> {
+        ids.iter().map(|&id| Ok((id, self.load(id)?))).collect()
     }
 
-    /// Forgets a table, along with any other partitions of the same table.
-    pub fn invalidate(&mut self, id: TableId) {
-        let Some(Some(gone)) = self.tables.remove(&id) else {
-            return;
-        };
-        self.tables.retain(|_, t| {
-            t.as_ref()
-                .is_none_or(|t| (&t.schema, &t.name) != (&gone.schema, &gone.name))
-        });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Counting(u32);
-    impl Catalog for Counting {
-        fn load(&mut self, id: TableId) -> anyhow::Result<Option<TableSchema>> {
-            self.0 += 1;
-            let name = if id.object < 10 {
-                "PARTITIONED"
-            } else {
-                "OTHER"
-            };
-            Ok(Some(TableSchema {
-                schema: "S".into(),
-                name: name.into(),
-                columns: vec![],
-            }))
-        }
-    }
-
-    #[test]
-    fn invalidating_one_partition_reloads_its_siblings_only() {
-        let ids = [1, 2, 10].map(|object| TableId {
-            tablespace: 2,
-            object,
-        });
-        let (mut cache, mut catalog) = (SchemaCache::default(), Counting(0));
-        for id in ids.iter().chain(&ids) {
-            cache.get(*id, &mut catalog).unwrap();
-        }
-        assert_eq!(catalog.0, 3);
-        cache.invalidate(ids[0]);
-        for id in ids {
-            cache.get(id, &mut catalog).unwrap();
-        }
-        assert_eq!(catalog.0, 5);
-    }
+    /// At least every table created or altered after `since`, or every table
+    /// without it. Includes changes not yet committed, and does not wait.
+    fn altered_since(&mut self, since: Option<&str>) -> anyhow::Result<Vec<AlteredTable>>;
 }

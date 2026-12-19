@@ -1,7 +1,7 @@
 //! Captures: raw log bytes saved with the table definitions needed to decode
 //! them. They reproduce a decoding problem without a database.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use anyhow::Context;
@@ -10,12 +10,15 @@ use serde::{Deserialize, Serialize};
 use crate::decode::{Decoder, OnDecodeError, TableFilter};
 use crate::event::ChangeEvent;
 use crate::gaps::IgnoredGaps;
+use crate::history::History;
 use crate::parser::{self, Body, TableId};
-use crate::schema::{Catalog, SchemaCache, TableSchema};
+use crate::schema::TableSchema;
 use crate::topology::{LogOrder, Topology};
 use crate::tx_buffer::{SpillConfig, TxBuffer};
 
 pub const LOG_FILE: &str = "log.bin";
+/// The same stretch of the log with the filter off, if it was asked for.
+pub const UNFILTERED_FILE: &str = "unfiltered.bin";
 pub const CATALOG_FILE: &str = "catalog.json";
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -34,16 +37,6 @@ pub struct SavedTable {
     pub definition: TableSchema,
 }
 
-impl Catalog for SavedCatalog {
-    fn load(&mut self, id: TableId) -> anyhow::Result<Option<TableSchema>> {
-        Ok(self
-            .tables
-            .iter()
-            .find(|t| t.id == id)
-            .map(|t| t.definition.clone()))
-    }
-}
-
 /// The tables whose definitions a capture of `log` must include: every table with
 /// a change, a truncate or a gap. Without a gap's table, replay could not tell
 /// whether it is one we emit, and would skip it.
@@ -57,7 +50,7 @@ pub fn tables_to_save(log: &[u8]) -> anyhow::Result<BTreeSet<TableId>> {
             Body::Commit { .. }
             | Body::Abort
             | Body::Undo { .. }
-            | Body::TableAltered(_)
+            | Body::TableAltered(..)
             | Body::Ignored => {}
         }
     }
@@ -77,7 +70,7 @@ pub fn replay(
         std::fs::read(&path).with_context(|| format!("reading {}", path.display()))
     };
     let log = read(LOG_FILE)?;
-    let mut catalog: SavedCatalog =
+    let catalog: SavedCatalog =
         serde_json::from_slice(&read(CATALOG_FILE)?).context("parsing the saved catalog")?;
     let topology = if catalog.purescale {
         Topology::PureScale
@@ -85,11 +78,15 @@ pub fn replay(
         Topology::SingleMember
     };
     let mut decoder = Decoder {
-        database: catalog.database.clone(),
+        database: catalog.database,
         filter,
         on_error,
         ignore_gaps,
-        schemas: SchemaCache::default(),
+        history: History::from_capture(
+            &log,
+            catalog.tables.into_iter().map(|t| (t.id, t.definition)),
+        )?,
+        skipped: HashSet::new(),
         topology,
     };
     let mut order = LogOrder::new(topology);
@@ -98,7 +95,7 @@ pub fn replay(
         let record = record.context("parsing the saved log")?;
         order.check(&record)?;
         if let Some(tx) = transactions.apply(record)? {
-            decoder.decode(tx, &mut catalog, emit)?;
+            decoder.decode(tx, emit)?;
         }
     }
     Ok(())

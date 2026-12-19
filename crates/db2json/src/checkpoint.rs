@@ -1,7 +1,7 @@
 //! Durable record of how far delivery has got.
 
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -76,31 +76,36 @@ impl CheckpointStore {
 
     /// Replaces the checkpoint. A crash leaves either the old or the new one.
     pub fn save(&self, position: Position) -> anyhow::Result<()> {
-        self.write(position)
-            .with_context(|| format!("saving {}", self.path.display()))
-    }
-
-    fn write(&self, position: Position) -> anyhow::Result<()> {
-        let dir = match self.path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        fs::create_dir_all(dir)?;
         let stored = Stored {
             version: VERSION,
             database: self.database.clone(),
             restart_lri: position.restart,
             committed_lri: position.committed,
         };
-        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer_pretty(&mut temp, &stored)?;
+        replace_file(&self.path, &stored)
+    }
+}
+
+/// Replaces the file at `path` with `value` as JSON. A crash leaves either the old
+/// file or the new one.
+pub(crate) fn replace_file(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
+    let write = || -> anyhow::Result<()> {
+        let dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        fs::create_dir_all(dir)?;
+        let mut temp = BufWriter::new(tempfile::NamedTempFile::new_in(dir)?);
+        serde_json::to_writer_pretty(&mut temp, value)?;
         temp.write_all(b"\n")?;
+        let temp = temp.into_inner()?;
         temp.as_file().sync_all()?;
-        temp.persist(&self.path)?;
+        temp.persist(path)?;
         // Make the rename itself durable.
         File::open(dir)?.sync_all()?;
         Ok(())
-    }
+    };
+    write().with_context(|| format!("saving {}", path.display()))
 }
 
 #[cfg(test)]

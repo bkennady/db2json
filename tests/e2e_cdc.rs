@@ -857,3 +857,112 @@ async fn a_reader_that_keeps_up_follows_recreated_tables_and_moved_partitions() 
     );
     sql(cleanup);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker"]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "the lock is only taken by other tests, each on its own thread"
+)]
+async fn rows_keep_the_definition_they_were_written_with() {
+    stack();
+    let _writes = TESTDB_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let up = ["up", "--detach", "--wait", "db2json"];
+    compose(&up, "");
+    let sink = Sink::new();
+    let cleanup = "DROP TABLE IF EXISTS E2E_HIST; DROP TABLE IF EXISTS E2E_HIST_OPEN; \
+         DROP TABLE IF EXISTS E2E_HIST_NEW1; DROP TABLE IF EXISTS E2E_HIST_NEW2; COMMIT;";
+    sql(cleanup);
+    sink.clear().await;
+    let inserted = |row: Value| json!(["E2E_HIST", "INSERT", null, row]);
+
+    sql(
+        "CREATE TABLE E2E_HIST (ID INT NOT NULL, A INT) DATA CAPTURE CHANGES;
+         CREATE TABLE E2E_HIST_OPEN (ID INT NOT NULL, A INT) DATA CAPTURE CHANGES;
+         COMMIT;
+         INSERT INTO E2E_HIST VALUES (1, 1);
+         COMMIT;",
+    );
+    assert_eq!(
+        sink.expect_from(&["E2E_HIST"], 1).await,
+        [inserted(json!({"ID": 1, "A": 1}))]
+    );
+
+    // The filtered log says nothing of a column rename.
+    sink.clear().await;
+    sql("ALTER TABLE E2E_HIST RENAME COLUMN A TO B;
+         INSERT INTO E2E_HIST VALUES (2, 2);
+         COMMIT;");
+    assert_eq!(
+        sink.expect_from(&["E2E_HIST"], 1).await,
+        [inserted(json!({"ID": 2, "B": 2}))]
+    );
+
+    // A rename left open makes readers of its catalog rows wait, but must not
+    // hold up the changes of other tables, nor the loading of their definitions.
+    // Creating a table would itself wait, so the new ones come first, while db2json
+    // is paused and cannot load them yet.
+    sink.clear().await;
+    compose(&["pause", "db2json"], "");
+    sql(
+        "CREATE TABLE E2E_HIST_NEW1 (ID INT NOT NULL) DATA CAPTURE CHANGES;
+         CREATE TABLE E2E_HIST_NEW2 (ID INT NOT NULL, V VARCHAR(5)) DATA CAPTURE CHANGES;
+         COMMIT;
+         INSERT INTO E2E_HIST_NEW1 VALUES (1);
+         INSERT INTO E2E_HIST_NEW2 VALUES (2, 'x');
+         COMMIT;",
+    );
+    let open = tokio::task::spawn_blocking(|| {
+        sql("ALTER TABLE E2E_HIST_OPEN RENAME COLUMN A TO B;
+             ! sleep 40;
+             COMMIT;");
+    });
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    compose(&["unpause", "db2json"], "");
+    sql("INSERT INTO E2E_HIST VALUES (3, 3); COMMIT;");
+    let tables = ["E2E_HIST", "E2E_HIST_NEW1", "E2E_HIST_NEW2"];
+    assert_eq!(
+        sink.expect_from(&tables, 3).await,
+        [
+            json!(["E2E_HIST_NEW1", "INSERT", null, {"ID": 1}]),
+            json!(["E2E_HIST_NEW2", "INSERT", null, {"ID": 2, "V": "x"}]),
+            inserted(json!({"ID": 3, "B": 3})),
+        ]
+    );
+    assert!(!open.is_finished(), "the rename was committed too early");
+    open.await.unwrap();
+
+    // Behind the log, each row gets the names of its own time.
+    sink.clear().await;
+    compose(&["stop", "db2json"], "");
+    sql("INSERT INTO E2E_HIST VALUES (4, 4);
+         COMMIT;
+         ALTER TABLE E2E_HIST RENAME COLUMN B TO C;
+         COMMIT;
+         INSERT INTO E2E_HIST VALUES (5, 5);
+         INSERT INTO E2E_HIST_OPEN VALUES (6, 6);
+         COMMIT;");
+    compose(&up, "");
+    assert_eq!(
+        sink.expect_from(&["E2E_HIST", "E2E_HIST_OPEN"], 3).await,
+        [
+            inserted(json!({"ID": 4, "B": 4})),
+            inserted(json!({"ID": 5, "C": 5})),
+            json!(["E2E_HIST_OPEN", "INSERT", null, {"ID": 6, "B": 6}]),
+        ]
+    );
+
+    // So do the rows of a table that is gone by the time they are read.
+    sink.clear().await;
+    compose(&["stop", "db2json"], "");
+    sql("INSERT INTO E2E_HIST VALUES (7, 7);
+         COMMIT;
+         DROP TABLE E2E_HIST;
+         COMMIT;");
+    compose(&up, "");
+    assert_eq!(
+        sink.expect_from(&["E2E_HIST"], 1).await,
+        [inserted(json!({"ID": 7, "C": 7}))]
+    );
+    sql(cleanup);
+}

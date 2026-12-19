@@ -50,8 +50,9 @@ dropped before its changes are read, its compressed row changes come back with s
 (SQL0204N, object not found), because the dictionary went with the table. The records' log
 manager header has flag `0x0400`, and the DMS header (function, table) is intact. Changes to a
 table without row compression come back normally, with sqlcode 0, even after it is dropped.
-Either way the table is gone, so db2json skips its changes with a warning, as for any table
-that no longer exists.
+If db2json has the table's definition from before the drop, it emits the readable changes, and
+the compressed ones are `dictionary` gaps. If it never saw the definition, it skips both with a
+warning.
 
 **Observed** on Db2 12.1.6 (`tests/fixtures/db2-12.1-dictionary`): run `REORG ...
 RESETDICTIONARY` twice on a `COMPRESS YES` table. A DMS insert compressed with the first
@@ -152,8 +153,7 @@ for the table (`replay::a_rename_is_logged_and_marks_the_table_altered`); the ne
 in it, so db2json reads it from the catalog again (`e2e_cdc::sql_to_json`). Functions 137 and 211 do appear,
 but only in type `0x0055` records, which are ignored.
 
-DOM functions used are 4 (drop), 11 (truncate), 12 (not logged initially), 35 (reorg) and
-101 (create). **Observed:** `ALTER TABLE ... ACTIVATE NOT LOGGED INITIALLY` writes DOM 12 for
+DOM functions used are 4 (drop), 11 (truncate), 12 (not logged initially) and 101 (create). **Observed:** `ALTER TABLE ... ACTIVATE NOT LOGGED INITIALLY` writes DOM 12 for
 the table, with the table at body offset 6 like the other DOM records, and then nothing for
 the rows changed in that transaction. 167 and 168 are implemented from the documentation only: no workload tried
 so far made Db2 12.1 write them.
@@ -174,9 +174,7 @@ compression needs nothing from the catalog
   rows (format 0). The `REORG` it needs writes DOM 35.
 - A table dropped and created again gets the **same table ID** as the old one, and so does
   each table created after it. DOM 4 and DOM 101 mark the table altered
-  (`replay::a_recreated_table_reuses_the_table_id_and_both_ddl_records_mark_it_altered`), so a
-  reader that keeps up reloads the definition in between. One that is behind meets the old
-  rows with the new definition; see [Standard format](#standard-format) for what catches it.
+  (`replay::a_recreated_table_reuses_the_table_id_and_both_ddl_records_mark_it_altered`).
 - `ATTACH PARTITION` keeps the attached table's ID for the new partition. Its transaction logs
   a 124, a 137 in a `0x0055` record, a 122 and an update of a bookkeeping row, against that ID;
   `SET INTEGRITY` logs a second 124 and bookkeeping update. `DETACH PARTITION` keeps the
@@ -184,8 +182,7 @@ compression needs nothing from the catalog
   137 in a `0x0055` record, and the asynchronous one that completes it logs a 124, a 137 in
   a `0x0055`, a 122 and a bookkeeping update. Either way the 122 marks the object altered
   (`replay::attaching_and_detaching_a_partition_marks_its_object_altered`,
-  `e2e_cdc::a_reader_that_keeps_up_follows_recreated_tables_and_moved_partitions`). Behind
-  the log, the saved or live catalog gives rows from before the move the table's later name.
+  `e2e_cdc::a_reader_that_keeps_up_follows_recreated_tables_and_moved_partitions`).
 - `INSERT ... SELECT`, also into an `APPEND ON` table, logs one 162 per row. Still no 167.
 
 **Observed** in every capture: in a row change (161–165), the 2 bytes at body offset 6 are
@@ -215,6 +212,52 @@ logs the parent's 161 first, then a 161 for each `ON DELETE CASCADE` child and a
 
 **Observed:** the length field at offset 8 is the *compressed* length when row compression
 is on, although the row that follows is already expanded. Use the length in the row itself.
+
+## Definition changes
+
+**Observed** on Db2 12.1.6 (`tests/fixtures/db2-12.1-history`, whose `unfiltered.bin` is the same
+log read with the filter off), and by hand on 11.5.9 for the records marked *.
+
+| Statement | Filtered log | `SYSCOLUMNS` key removed | `ALTER_TIME` |
+|---|---|---|---|
+| `CREATE TABLE` * | DOM 101 | no | set |
+| `DROP TABLE` * | DOM 4 | every column | row gone |
+| `ADD COLUMN` * | 102 | no | moves |
+| `DROP COLUMN` | 169 | that column | moves |
+| `SET DATA TYPE`, `SET`/`DROP NOT NULL` | 113 | no | moves |
+| `SET DEFAULT` | 113 where the column had no default; nothing in the one case where it had | no | moves |
+| **`RENAME COLUMN`** * | **nothing** | that column | moves |
+| `RENAME TABLE` | 122 | every column, under the old name | **stays** |
+| `REORG` | DOM 35 | no | stays |
+| `CREATE INDEX`, `COMMENT`, `GRANT`, `RUNSTATS` | nothing about the definition | no | stays |
+
+- A change to a partitioned table logs its record for **each partition's** object.
+- With the filter off, the prefix is 48 bytes: the two LRIs, without length and sqlcode.
+- `CREATE INDEX` and `DROP INDEX` write DOM 101 and 4 too, but only in the unfiltered log, and
+  with 1 instead of 0 in body byte 10.
+- `REORG` changes nothing in the catalog: the columns change with the `ALTER` that makes the
+  `REORG` necessary. So DOM 35 does not count as a definition change.
+
+**Removed index key.** Component 2 (index manager), function 141, table 0.6 (`SYSIBM.SYSCOLUMNS`
+on both versions). The key length is at body offset 44 and counts its own 2 bytes; the key is at
+46. The index on owner, table and column has three strings, each a 2-byte length and the text in
+the **database's** code page (`é` is `E9` in a Latin-1 database). Keys of the table's other two
+indexes have another shape. Function 101 adds a key in the same way. The removed key is the only
+sign of a column rename, and marks its exact position. IBM does not document the catalog's
+index records for this use.
+
+**Function 113.** Body offset 6 is the column's position from 0. The old descriptor is at 8 and
+the new at 16, each of four 2-byte fields: type, length, flags, offset. In the flags, bit `0x1` is
+nullable and bit `0x2` not nullable. Type `0x0101` is `VARCHAR`; its length is the maximum and not
+how it is stored.
+
+**Table IDs.** `SYSCAT.TABLES.TABLEID` is a `SMALLINT`, so an object ID above 32767 shows as a
+negative number (minus 65536). `SYSCAT.DATAPARTITIONS.PARTITIONOBJECTID` has the real one, also for
+tables that are not partitioned. Observed on 12.1.6 with 10,001 tables in one table space.
+
+**Catalog reads.** A query that reads catalog rows changed by an open transaction waits for it to
+end, although `CUR_COMMIT` is on; then it returns the new rows. `WITH UR` does not wait, and shows
+the uncommitted change. The log reader returns records of open transactions.
 
 ## Changes that are not logged
 
@@ -271,7 +314,8 @@ section. A row whose offset points there was written under another definition: i
 `tests/fixtures/db2-12.1-alter` an `INT` column of a dropped table, read as the `VARCHAR`
 slot of the table created in its place, has offset 1 in a 9-byte fixed section. db2json
 stops on it with a schema mismatch, as it does when the slots do not add up to the fixed
-section length. Neither check catches a recreated table whose slots line up with the old.
+section length. Neither check catches a definition whose slots line up, so they are only a second
+line of defence behind the schema history.
 
 A row written before `ADD COLUMN` has a shorter fixed section, ending after the last column
 that existed. **Observed:** for such a row Db2 returns the default the column was *added*

@@ -65,7 +65,8 @@ impl GapKind {
             }
             Self::Dictionary => {
                 "a change was compressed with a dictionary Db2 no longer has, so it cannot \
-                 be read; REORG RESETDICTIONARY probably ran more than once since"
+                 be read; since then REORG RESETDICTIONARY probably ran more than once, or the \
+                 table was dropped"
             }
             Self::UnknownRecord => {
                 "the log holds a data manager record db2json does not understand, so the \
@@ -180,6 +181,13 @@ impl IgnoredGaps {
             .map(|rule| rule.as_ref().parse())
             .collect::<anyhow::Result<_>>()
             .map(Self)
+    }
+
+    /// Whether a rule allows the gap whichever table it is in.
+    pub fn allows_in_any_table(&self, kind: GapKind, lri: Lri) -> bool {
+        self.0
+            .iter()
+            .any(|rule| rule.table.is_none() && rule.allows(kind, "", "", lri))
     }
 
     /// Returns the gap as an error unless a rule allows it.

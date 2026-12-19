@@ -1160,7 +1160,7 @@ fn a_rename_is_logged_and_marks_the_table_altered() {
         .map(|r| r.unwrap().body)
         .filter_map(|body| match body {
             db2json::parser::Body::Rows { table: t, .. } if t == table => Some("rows"),
-            db2json::parser::Body::TableAltered(t) if t == table => Some("altered"),
+            db2json::parser::Body::TableAltered(t, _) if t == table => Some("altered"),
             _ => None,
         })
         .collect();
@@ -1182,7 +1182,7 @@ fn no_capture_has_a_change_to_a_catalog_table() {
                 db2json::parser::Body::Rows { table, .. }
                 | db2json::parser::Body::Undo { table, .. }
                 | db2json::parser::Body::Truncate(table)
-                | db2json::parser::Body::TableAltered(table)
+                | db2json::parser::Body::TableAltered(table, _)
                 | db2json::parser::Body::Gap { table, .. } => table,
                 db2json::parser::Body::Commit { .. }
                 | db2json::parser::Body::Abort
@@ -1210,22 +1210,14 @@ fn alter_changes(tables: &[&str]) -> Vec<Value> {
         .collect()
 }
 
-/// The error a replay of `db2-12.1-alter` stops with when it lets `table` through.
-fn alter_mismatch(table: &str) -> String {
-    let (_, result) = replay_allowing("db2-12.1-alter", &[table], &[]);
-    let error = result.unwrap_err();
-    let mismatch = error
-        .chain()
-        .find_map(|e| e.downcast_ref::<db2json::parser::dms_row::RowError>())
-        .unwrap_or_else(|| panic!("not a row error: {error:#}"));
-    assert!(
-        matches!(
-            mismatch,
-            db2json::parser::dms_row::RowError::SchemaMismatch(_)
-        ),
-        "{mismatch}"
-    );
-    format!("{error:#}")
+/// Checks that a replay of `db2-12.1-alter` that lets `table` through stops at its
+/// first row, because only a later definition is in the saved catalog.
+fn assert_definition_lost(table: &str) {
+    let (events, result) = replay_allowing("db2-12.1-alter", &[table], &[]);
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(events.is_empty(), "{events:?}");
+    let expected = format!("table DB2INST1.{table}: its definition was changed again at LRI");
+    assert!(error.contains(&expected), "{error}");
 }
 
 #[test]
@@ -1271,29 +1263,16 @@ fn rows_decode_across_value_compression_switched_on_and_off() {
 
 #[test]
 fn a_row_from_before_a_dropped_column_stops_when_read_behind_the_log() {
-    let error = alter_mismatch("A_DROPCOL");
-    assert!(error.contains("DB2INST1.A_DROPCOL"), "{error}");
+    assert_definition_lost("A_DROPCOL");
 }
 
 #[test]
-fn a_row_from_a_dropped_table_of_another_shape_stops_instead_of_meeting_its_successor() {
-    // Each table was dropped and created again under the same table ID, so the
-    // old row meets the new definition. A_RECREATE's old INT would otherwise read
+fn a_row_from_a_dropped_table_stops_instead_of_meeting_its_successor() {
+    // Each table was dropped and created again under the same table ID. The old
+    // row would otherwise meet the new definition: A_RECREATE's old INT would read
     // as an empty VARCHAR.
-    for (table, reason) in [
-        (
-            "A_SAMESHAPE",
-            "column W ends at byte 10 of a 9-byte fixed section",
-        ),
-        (
-            "A_RECREATE",
-            "column V points at byte 1, inside the 9-byte fixed section",
-        ),
-    ] {
-        let error = alter_mismatch(table);
-        assert!(error.contains(&format!("DB2INST1.{table}")), "{error}");
-        assert!(error.contains(reason), "{error}");
-    }
+    assert_definition_lost("A_SAMESHAPE");
+    assert_definition_lost("A_RECREATE");
 }
 
 #[test]
@@ -1308,7 +1287,7 @@ fn a_recreated_table_reuses_the_table_id_and_both_ddl_records_mark_it_altered() 
         .map(|r| r.unwrap().body)
         .filter_map(|body| match body {
             db2json::parser::Body::Rows { table: t, .. } if t == table => Some("rows"),
-            db2json::parser::Body::TableAltered(t) if t == table => Some("altered"),
+            db2json::parser::Body::TableAltered(t, _) if t == table => Some("altered"),
             _ => None,
         })
         .collect();
@@ -1332,7 +1311,7 @@ fn attaching_and_detaching_a_partition_marks_its_object_altered() {
                 db2json::parser::Body::Rows { table: t, changes } if t == table => {
                     Some(format!("rows {}", changes.len()))
                 }
-                db2json::parser::Body::TableAltered(t) if t == table => Some("altered".into()),
+                db2json::parser::Body::TableAltered(t, _) if t == table => Some("altered".into()),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -1375,11 +1354,12 @@ mod restart {
     use db2json::decode::{Decoder, OnDecodeError, TableFilter};
     use db2json::event::ChangeEvent;
     use db2json::gaps::IgnoredGaps;
+    use db2json::history::History;
     use db2json::lri::Lri;
     use db2json::parser::TableId;
     use db2json::pipeline::{self, LogSource, Options, Read};
     use db2json::replay::SavedCatalog;
-    use db2json::schema::{Catalog, SchemaCache, TableSchema};
+    use db2json::schema::{AlteredTable, Catalog, Definition};
     use db2json::sink::{EventSink, SinkError};
     use db2json::topology::Topology;
     use db2json::tx_buffer::SpillConfig;
@@ -1412,8 +1392,15 @@ mod restart {
     }
 
     impl Catalog for CaptureLog {
-        fn load(&mut self, id: TableId) -> anyhow::Result<Option<TableSchema>> {
-            self.catalog.load(id)
+        fn load(&mut self, id: TableId) -> anyhow::Result<Definition> {
+            let table = self.catalog.tables.iter().find(|t| t.id == id);
+            Ok(table.map_or(Definition::Gone, |t| {
+                Definition::Table(t.definition.clone())
+            }))
+        }
+
+        fn altered_since(&mut self, _: Option<&str>) -> anyhow::Result<Vec<AlteredTable>> {
+            Ok(vec![])
         }
     }
 
@@ -1445,6 +1432,14 @@ mod restart {
             Ok(Read {
                 next: last,
                 at_end: false,
+            })
+        }
+
+        fn read_unfiltered(&mut self, from: Lri, buf: &mut Vec<u8>) -> anyhow::Result<Read> {
+            buf.clear();
+            Ok(Read {
+                next: from,
+                at_end: true,
             })
         }
     }
@@ -1487,7 +1482,8 @@ mod restart {
             filter: TableFilter::parse(&[format!("DB2INST1.{table}")]).unwrap(),
             on_error: OnDecodeError::Halt,
             ignore_gaps: IgnoredGaps::default(),
-            schemas: SchemaCache::default(),
+            history: History::new(start.restart),
+            skipped: Default::default(),
             topology: Topology::SingleMember,
         };
         let accepted = Arc::new(Mutex::new(Vec::new()));

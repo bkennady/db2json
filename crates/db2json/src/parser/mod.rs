@@ -6,6 +6,7 @@
 pub mod cursor;
 pub mod dms_row;
 pub mod header;
+pub mod unfiltered;
 
 pub use header::{Header, LogStream, RecordType, Tid};
 
@@ -87,6 +88,32 @@ pub enum Undo {
     Update(Rid),
 }
 
+/// How a log record says a table changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Alteration {
+    Created,
+    Dropped,
+    /// Renamed, or attached to or detached from a partitioned table.
+    Renamed,
+    /// Columns were added after the existing ones.
+    ColumnsAdded,
+    /// One column changed in a way that can be worked out backwards.
+    ColumnAdjusted(Adjustment),
+    /// Any other change to the columns.
+    Redefined,
+}
+
+/// A change of a column's nullability, default or maximum length. Its type stays
+/// the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Adjustment {
+    /// Position of the column in the table, from 0.
+    pub column: u16,
+    pub nullable_before: bool,
+    pub nullable_after: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Body<'a> {
     Commit {
@@ -106,7 +133,7 @@ pub enum Body<'a> {
     },
     Truncate(TableId),
     /// The table's definition may have changed.
-    TableAltered(TableId),
+    TableAltered(TableId, Alteration),
     /// Changes to this table were, or will be, made without logging them.
     Gap {
         table: TableId,
@@ -311,8 +338,10 @@ fn parse_normal(body: &[u8], lri: Lri) -> Result<Body<'_>, ParseError> {
                     table,
                     kind: GapKind::NotLogged,
                 },
-                // Drop, reorg and create table.
-                4 | 35 | 101 => Body::TableAltered(table),
+                4 => Body::TableAltered(table, Alteration::Dropped),
+                101 => Body::TableAltered(table, Alteration::Created),
+                // Among others 35, REORG. The definition changes with the ALTER
+                // that needs the REORG, not with the REORG.
                 _ => Body::Ignored,
             })
         }
@@ -375,8 +404,9 @@ fn parse_dms(function: u8, body: &[u8], lri: Lri) -> Result<Body<'_>, ParseError
             }
             Ok(Body::Rows { table, changes })
         }
-        // Add/drop/alter column and rename, with their undo counterparts.
-        102 | 104 | 113 | 115 | 116 | 119 | 122 | 123 | 169 | 170 => Ok(Body::TableAltered(table)),
+        102 | 104 | 113 | 115 | 116 | 119 | 122 | 123 | 169 | 170 => {
+            Ok(Body::TableAltered(table, alteration(function, body)?))
+        }
         124 => {
             const PROPAGATION: u64 = 1;
             let (changed, values) = (cursor::u64(body, 6)?, cursor::u64(body, 14)?);
@@ -394,6 +424,43 @@ fn parse_dms(function: u8, body: &[u8], lri: Lri) -> Result<Body<'_>, ParseError
     }
 }
 
+/// What a DMS record about a definition says: add, alter or drop column, rename,
+/// or the undoing of one.
+fn alteration(function: u8, body: &[u8]) -> Result<Alteration, ParseError> {
+    Ok(match function {
+        102 => Alteration::ColumnsAdded,
+        113 => altered_column(body)?,
+        122 | 123 => Alteration::Renamed,
+        _ => Alteration::Redefined,
+    })
+}
+
+/// Function 113. **Observed** on Db2 12.1: the column's position, then its old
+/// and its new descriptor, each made of type, length, flags and offset.
+fn altered_column(body: &[u8]) -> Result<Alteration, ParseError> {
+    const VARCHAR: u16 = 0x0101;
+    let field = |at| cursor::u16(body, at);
+    let nullable = |flags: u16| match flags & 3 {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    };
+    let (old_type, old_len, old_flags) = (field(8)?, field(10)?, field(12)?);
+    let (new_type, new_len, new_flags) = (field(16)?, field(18)?, field(20)?);
+    // A row holds the length of its VARCHARs, so their maximum does not matter.
+    let same_storage = old_type == new_type && (old_len == new_len || old_type == VARCHAR);
+    Ok(match (nullable(old_flags), nullable(new_flags)) {
+        (Some(nullable_before), Some(nullable_after)) if same_storage => {
+            Alteration::ColumnAdjusted(Adjustment {
+                column: field(6)?,
+                nullable_before,
+                nullable_after,
+            })
+        }
+        _ => Alteration::Redefined,
+    })
+}
+
 fn parse_compensation(body: &[u8], lri: Lri) -> Result<Body<'_>, ParseError> {
     if cursor::u8(body, 0)? != DMS {
         return Ok(Body::Ignored);
@@ -408,7 +475,9 @@ fn parse_compensation(body: &[u8], lri: Lri) -> Result<Body<'_>, ParseError> {
     match cursor::u8(body, 1)? {
         110 | 131 => one(Undo::Insert(rid(body, 12)?)),
         // Undo add/alter/drop column and rename: the definition changes back.
-        104 | 115 | 119 | 123 | 170 => Ok(Body::TableAltered(table)),
+        function @ (104 | 115 | 119 | 123 | 170) => {
+            Ok(Body::TableAltered(table, alteration(function, body)?))
+        }
         111 | 166 => one(Undo::Delete(rid(body, 12)?)),
         112 => one(Undo::Update(rid(body, 12)?)),
         168 => {
@@ -476,6 +545,30 @@ pub(crate) mod testing {
         out.extend([0, 0, 0, 0, 0, tid, 0, 0]);
         out.resize(out.len() + header_len - 40, 0);
         out.extend(body);
+        out
+    }
+
+    /// A record as it is returned with the log filter off.
+    pub fn unfiltered(kind: u16, tid: u8, lsn: u64, body: &[u8]) -> Vec<u8> {
+        let mut out = record(kind, tid, lsn, body);
+        out.drain(48..56);
+        out
+    }
+
+    /// The index record of a column name removed from the catalog, as captured on
+    /// Db2 12.1.6 when a column was renamed.
+    pub fn removed_name(schema: &[u8], table: &[u8], column: &[u8]) -> Vec<u8> {
+        let mut out = vec![
+            0x02, 0x8d, 0, 0, 6, 0, 0, 0, 6, 0, 1, 0, 2, 0, 0, 0, 3, 0, 0, 0, 7, 0, 0xda, 1, 0, 0,
+            0, 0, 3, 0, 0, 0, 0x38, 0, 0x15, 0, 4, 0, 0x15, 0, 0xff, 0xff, 0, 0,
+        ];
+        let key = [schema, table, column];
+        let len = 2 + key.iter().map(|s| 2 + s.len()).sum::<usize>();
+        out.extend((len as u16).to_le_bytes());
+        for text in key {
+            out.extend((text.len() as u16).to_le_bytes());
+            out.extend(text);
+        }
         out
     }
 
@@ -754,7 +847,10 @@ mod tests {
         for function in [104, 115, 119, 123, 170] {
             let buf = record(0x43, 1, 10, &dms(function, 1, &[]));
             let body = records(&buf).next().unwrap().unwrap().body;
-            assert_eq!(body, Body::TableAltered(TABLE), "{function}");
+            assert!(
+                matches!(body, Body::TableAltered(TABLE, _)),
+                "{function}: {body:?}"
+            );
         }
     }
 

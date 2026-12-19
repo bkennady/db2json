@@ -1,17 +1,18 @@
 //! Turns a committed transaction into change events.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::event::{ChangeEvent, Metadata, Operation};
 use crate::gaps::{DataGap, IgnoredGaps};
+use crate::history::{History, InForce};
 use crate::lri::Lri;
-use crate::parser::dms_row::{self, Row, RowError};
+use crate::parser::dms_row::{self, Row};
 use crate::parser::{Rid, TableId};
-use crate::schema::{Catalog, SchemaCache, TableSchema};
+use crate::schema::{TableName, TableSchema};
 use crate::topology::Topology;
 use crate::tx_buffer::{Entry, Op, OwnedImage, Transaction};
 
@@ -119,7 +120,7 @@ impl TableFilter {
         Ok(self)
     }
 
-    fn accepts(&self, table: &TableSchema) -> bool {
+    fn accepts(&self, table: &TableName) -> bool {
         self.accepts_name(&table.schema, &table.name)
     }
 
@@ -162,7 +163,9 @@ pub struct Decoder {
     pub on_error: OnDecodeError,
     /// Gaps to log and carry on past, instead of stopping.
     pub ignore_gaps: IgnoredGaps,
-    pub schemas: SchemaCache,
+    pub history: History,
+    /// Tables already warned about because their changes are skipped.
+    pub skipped: HashSet<TableId>,
     /// On pureScale, events name their log stream.
     pub topology: Topology,
 }
@@ -259,7 +262,6 @@ impl Decoder {
     pub fn decode(
         &mut self,
         tx: Transaction,
-        catalog: &mut dyn Catalog,
         emit: &mut dyn FnMut(ChangeEvent) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let info = TxInfo {
@@ -278,28 +280,56 @@ impl Decoder {
 
         for op in tx.into_ops() {
             let Entry { lri, table, op } = op?;
+            // The history already has the change.
             if matches!(op, Op::TableAltered) {
-                self.schemas.invalidate(table);
                 continue;
             }
+            let definition = self.history.in_force(table, lri)?;
             // Checked first, so that a table we do not emit can never stop us.
-            let schema = match self.schemas.get(table, catalog)? {
-                Some(schema) if self.filter.accepts(schema) => schema,
-                _ => continue,
+            let name = match &definition {
+                InForce::Table(table) => Some(&table.name),
+                InForce::Unreadable { name, .. } => Some(*name),
+                InForce::Lost { name, .. } => name.as_ref(),
+                InForce::Gone => {
+                    if self.skipped.insert(table) {
+                        tracing::warn!(
+                            tablespace = table.tablespace,
+                            object = table.object,
+                            "logged changes belong to a table that was dropped before db2json \
+                             could read its definition; skipping them"
+                        );
+                    }
+                    continue;
+                }
             };
+            if name.is_some_and(|name| !self.filter.accepts(name)) {
+                continue;
+            }
             if let Op::Gap(kind) = op {
                 // Not a decoding error, so ON_DECODE_ERROR=skip does not cover it.
-                self.ignore_gaps.check(DataGap {
-                    kind,
-                    schema: schema.schema.clone(),
-                    table: schema.name.clone(),
-                    lri,
-                })?;
+                match name {
+                    Some(name) => self.ignore_gaps.check(DataGap {
+                        kind,
+                        schema: name.schema.clone(),
+                        table: name.name.clone(),
+                        lri,
+                    })?,
+                    None if self.ignore_gaps.allows_in_any_table(kind, lri) => {}
+                    None => {
+                        return Err(unreadable(table, &definition)
+                            .context(format!("a {kind} gap at LRI {lri}")));
+                    }
+                }
                 continue;
             }
-            let decoded = moved
-                .resolve(table, op)
-                .and_then(|raw| raw.map_or(Ok(None), |raw| self.rows(table, raw, catalog)));
+            let decoded = match &definition {
+                InForce::Table(schema) => moved
+                    .resolve(table, op)
+                    .and_then(|raw| raw.map(|raw| rows(schema, raw)).transpose()),
+                // Bookkeeping rows are not changes to the table.
+                _ if op.is_internal() => Ok(None),
+                _ => Err(unreadable(table, &definition)),
+            };
             let event = match decoded {
                 Ok(Some(parts)) => parts,
                 Ok(None) => continue,
@@ -313,46 +343,6 @@ impl Decoder {
             tx_seq += 1;
         }
         Ok(())
-    }
-
-    fn rows(
-        &mut self,
-        table: TableId,
-        (operation, old, new): RawChange,
-        catalog: &mut dyn Catalog,
-    ) -> anyhow::Result<Option<DecodedChange>> {
-        let mut retried = false;
-        loop {
-            let Some(schema) = self.schemas.get(table, catalog)? else {
-                return Ok(None);
-            };
-            let decode = |image: &Option<Vec<u8>>| {
-                image
-                    .as_deref()
-                    .map(|bytes| dms_row::decode(bytes, schema))
-                    .transpose()
-            };
-            match decode(&old).and_then(|old| Ok((old, decode(&new)?))) {
-                Ok((before, after)) => {
-                    return Ok(Some(DecodedChange {
-                        schema: schema.schema.clone(),
-                        table: schema.name.clone(),
-                        operation,
-                        before,
-                        after,
-                    }));
-                }
-                // The cached definition may simply be out of date.
-                Err(RowError::SchemaMismatch(_)) if !retried => {
-                    retried = true;
-                    self.schemas.invalidate(table);
-                }
-                Err(e) => {
-                    let name = schema.qualified_name();
-                    return Err(anyhow::Error::new(e).context(format!("table {name}")));
-                }
-            }
-        }
     }
 
     fn event(&self, change: DecodedChange, info: &TxInfo, tx_seq: u64, lri: Lri) -> ChangeEvent {
@@ -382,6 +372,49 @@ impl Decoder {
             },
             before: change.before.map(|r| r.values),
             after: change.after.map(|r| r.values),
+        }
+    }
+}
+
+fn rows(schema: &TableSchema, (operation, old, new): RawChange) -> anyhow::Result<DecodedChange> {
+    let decode = |image: Option<Vec<u8>>| {
+        image
+            .map(|bytes| dms_row::decode(&bytes, schema))
+            .transpose()
+            .with_context(|| format!("table {}", schema.name))
+    };
+    Ok(DecodedChange {
+        schema: schema.name.schema.clone(),
+        table: schema.name.name.clone(),
+        operation,
+        before: decode(old)?,
+        after: decode(new)?,
+    })
+}
+
+/// Why a change to a table without a usable definition cannot be decoded.
+fn unreadable(id: TableId, definition: &InForce<'_>) -> anyhow::Error {
+    let TableId { tablespace, object } = id;
+    match definition {
+        InForce::Unreadable { name, reason } => anyhow!("table {name}: {reason}"),
+        InForce::Lost { name, changed } => {
+            let table = match name {
+                Some(name) => format!("table {name}"),
+                None => format!("a table with ID {tablespace}.{object}, its name unknown"),
+            };
+            let changed = match changed {
+                Some(lri) => format!(" at LRI {lri}"),
+                None => String::new(),
+            };
+            anyhow!(
+                "{table}: its definition was changed again{changed} before db2json could read \
+                 it, so this change cannot be decoded; bring the receiver's copy of the table up \
+                 to date another way, then go on with ON_DECODE_ERROR=skip until db2json has \
+                 caught up"
+            )
+        }
+        InForce::Table(_) | InForce::Gone => {
+            anyhow!("no definition for the table with ID {tablespace}.{object}")
         }
     }
 }
@@ -441,10 +474,9 @@ mod tests {
 
     #[test]
     fn filter_matches_whole_schemas_and_single_tables() {
-        let table = |s: &str, t: &str| TableSchema {
+        let table = |s: &str, t: &str| TableName {
             schema: s.into(),
             name: t.into(),
-            columns: vec![],
         };
         let filter = TableFilter::parse(&["A.*", "B.ORDERS"]).unwrap();
         assert!(filter.accepts(&table("A", "X")));
@@ -455,10 +487,9 @@ mod tests {
 
     #[test]
     fn excluded_tables_are_left_out_even_when_included() {
-        let table = |s: &str, t: &str| TableSchema {
+        let table = |s: &str, t: &str| TableName {
             schema: s.into(),
             name: t.into(),
-            columns: vec![],
         };
         let filter = TableFilter::parse(&["A.*"])
             .unwrap()
@@ -556,10 +587,9 @@ mod tests {
     #[test]
     fn an_empty_filter_setting_emits_every_table() {
         // As from TABLES= in a compose file or a shell.
-        let any = TableSchema {
+        let any = TableName {
             schema: "A".into(),
             name: "X".into(),
-            columns: vec![],
         };
         for empty in [&[""][..], &["", " "], &[]] {
             assert!(
