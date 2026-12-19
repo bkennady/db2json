@@ -28,7 +28,13 @@ enum Command {
     /// Stream changes until stopped (the default)
     Run,
     /// Save raw log bytes and table definitions, up to the end of the log
-    Capture { dir: PathBuf },
+    Capture {
+        dir: PathBuf,
+        /// Also save the log unfiltered, which shows column renames. It holds
+        /// changes to every table in the database
+        #[arg(long)]
+        unfiltered: bool,
+    },
     /// Decode a saved capture to stdout, without a database
     Replay { dir: PathBuf },
 }
@@ -67,7 +73,7 @@ fn start(cli: Cli) -> anyhow::Result<()> {
             })
         }
         #[cfg(feature = "db2")]
-        Command::Capture { dir } => live::capture(&settings, &dir),
+        Command::Capture { dir, unfiltered } => live::capture(&settings, &dir, unfiltered),
         #[cfg(feature = "db2")]
         Command::Run => live::run(&settings),
         #[cfg(not(feature = "db2"))]
@@ -79,6 +85,7 @@ fn start(cli: Cli) -> anyhow::Result<()> {
 
 #[cfg(feature = "db2")]
 mod live {
+    use std::collections::HashSet;
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -89,9 +96,9 @@ mod live {
     use db2json::client::Client;
     use db2json::config::{Settings, SinkConfig, StartFrom};
     use db2json::decode::{Decoder, TableFilter};
+    use db2json::history::History;
     use db2json::lri::Lri;
     use db2json::pipeline::{self, LogSource};
-    use db2json::schema::SchemaCache;
     use db2json::sink::{EventSink, HttpSink, Shutdown, StdoutSink};
     use db2json::topology::Topology;
     use tokio::runtime::Runtime;
@@ -176,7 +183,7 @@ mod live {
         Ok(())
     }
 
-    pub fn capture(settings: &Settings, dir: &Path) -> anyhow::Result<()> {
+    pub fn capture(settings: &Settings, dir: &Path, unfiltered: bool) -> anyhow::Result<()> {
         let mut client = connect(settings)?;
         // Captures are how pureScale support gets confirmed, so no opt-in is needed.
         let purescale = client.is_purescale()?;
@@ -184,7 +191,7 @@ mod live {
             tracing::warn!("capturing from a pureScale database");
         }
         let from = first_position(settings, &mut client)?;
-        client.capture(from, dir, purescale)
+        client.capture(from, dir, purescale, unfiltered)
     }
 
     pub fn run(settings: &Settings) -> anyhow::Result<()> {
@@ -197,8 +204,12 @@ mod live {
         check_tables(&filter, &mut client)?;
 
         let checkpoints = CheckpointStore::new(settings.checkpoint_path(), client.database());
-        let start = match checkpoints.load()? {
-            Some(position) => position,
+        let history_path = settings.checkpoint_path().with_extension("schemas.json");
+        let (start, history) = match checkpoints.load()? {
+            Some(position) => (
+                position,
+                History::resume(&history_path, client.database(), position.restart)?,
+            ),
             None => {
                 let restart = first_position(settings, &mut client)?;
                 // Saved, a position Db2 cannot read would fail every restart, even
@@ -210,7 +221,10 @@ mod live {
                 };
                 // Saved now so that a crash before the first event loses nothing.
                 checkpoints.save(position)?;
-                position
+                // A history left by an earlier run says nothing about the log
+                // between its end and here.
+                let history = History::create(&history_path, client.database(), restart);
+                (position, history)
             }
         };
         tracing::info!(
@@ -224,7 +238,8 @@ mod live {
             filter,
             on_error: settings.on_decode_error.unwrap_or_default(),
             ignore_gaps,
-            schemas: SchemaCache::default(),
+            history,
+            skipped: HashSet::new(),
             topology,
         };
 

@@ -587,8 +587,10 @@ mod tests {
     #[test]
     fn a_row_wider_than_its_table_is_a_schema_mismatch() {
         let schema = |n: usize| TableSchema {
-            schema: "S".into(),
-            name: "T".into(),
+            name: crate::schema::TableName {
+                schema: "S".into(),
+                name: "T".into(),
+            },
             columns: vec![column(ColumnType::Integer); n],
         };
         let image = [0, 0, 16, 0, 1, 0, 8, 0, 1, 0, 0, 0, 2, 0, 0, 0];

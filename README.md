@@ -43,8 +43,9 @@ docker run --restart unless-stopped -v db2json_state:/var/lib/db2json \
   db2json:1.0.0
 ```
 
-The volume holds the checkpoint. db2json exits on errors it cannot safely handle, including
-a lost connection, and resumes from the checkpoint when restarted.
+The volume holds the checkpoint and, beside it, the history of table definitions
+(`checkpoint.schemas.json`). Keep, copy and restore the two together. db2json exits on errors it
+cannot safely handle, including a lost connection, and resumes from the checkpoint when restarted.
 
 Exit status 3 means a **data gap**: a table db2json emits was changed without logging the rows
 (see [Data gaps](#data-gaps)). Restarting stops at the same place again, so alert on it rather
@@ -69,7 +70,7 @@ are the variable names in kebab case (`--batch-size`), TOML keys in snake case
 | `SINK_HTTP_TIMEOUT_MS` | `30000` | Request timeout |
 | `SINK_HTTP_MAX_ATTEMPTS` | `0` | `0` retries forever |
 | `BATCH_SIZE` | `500` | Maximum events per delivery |
-| `POLL_INTERVAL_MS` | `200` | Pause at the end of the log |
+| `POLL_INTERVAL_MS` | `200` | Pause at the end of the log; see [Load on the database](#load-on-the-database) |
 | `LOG_BUFFER_BYTES` | `1048576` | Read buffer, at least `65536` |
 | `ON_DECODE_ERROR` | `halt` | `skip` logs the error and **drops the event** |
 | `IGNORE_GAPS` | none | Data gaps to log and continue past, comma separated. See [Data gaps](#data-gaps) |
@@ -183,9 +184,6 @@ row it was. Only the 12.1 capture shows this case.
   nothing is lost. If you run pureScale, please share a `db2json capture` (no opt-in
   needed) of synthetic data.
 - **Not yet supported (planned):** multi-partition (DPF) databases.
-- **Table definitions** come from the live catalog until schema history is built. Behind the
-  log, rows logged before an `ALTER TABLE` usually stop db2json. After a change that keeps
-  the physical layout, such as a column rename, they can decode with the new definition.
 - **Encodings:** only code pages 1208 (UTF-8), 819 and 1252. Invalid text is a decode error.
 - **Never captured:** changes made by `LOAD`, under `NOT LOGGED INITIALLY`, or with
   `DATA CAPTURE NONE`. db2json stops when it meets one; see [Data gaps](#data-gaps). Only
@@ -196,13 +194,34 @@ row it was. Only the 12.1 capture shows this case.
   history or `REFRESH TABLE`, arrive as ordinary events in that statement's transaction. They
   are not marked as such.
 - **`TRUNCATE`** of a partitioned table emits one event per partition.
-- **Schema changes:** let db2json catch up before dropping a column or table, or attaching or
-  detaching a partition. Otherwise it may stop on a dropped column, or skip a dropped table's
-  changes with a warning. Db2 gives a table created after a drop the dropped table's ID, so
-  its old rows meet the new definition: db2json stops on them, unless the two layouts line up,
-  in which case they may decode wrongly. Rows written before an attach or detach carry the
-  table name from after it. A changed table with the same physical layout as before cannot be
-  detected, and may decode wrongly.
+- **Schema changes:** each row is decoded with the definition its table had when it was
+  written, also after a restart and for a table dropped since. But db2json can only know a
+  definition it saw. If a table changes twice while db2json is stopped or far behind, the one in
+  between is lost, and db2json stops at the first row that needs it. The same goes for rows from
+  before a change if `START_FROM` is in the past. New columns, defaults, `SET`/`DROP NOT NULL`
+  and longer `VARCHAR`s are no problem. For the rest, let db2json catch up between changes.
+  Changes to a table created *and* dropped while db2json was not looking are skipped with a
+  warning.
+
+## Load on the database
+
+Besides reading the log, db2json asks the catalog which tables were altered, after each read of
+the log that brings changes to captured tables. Otherwise it asks at most every 5 seconds, and not
+at all while the log stands still. The query takes no row locks, but its cost grows with the number
+of tables in the database. Measured on Db2 12.1 in a container, with the catalog in memory:
+
+| Tables | CPU per query |
+|---|---|
+| 500 | 0.6 ms |
+| 10,000 | 5 ms |
+| 10,000, all created or altered in the last day | 21 ms |
+
+With many thousands of tables, raise `POLL_INTERVAL_MS`: at `1000`, db2json asks about once a second
+at most once it has caught up, and events can arrive up to a second later.
+
+The first start loads the definition of every table, 500 to a query. That took 0.6 seconds for 2,000
+tables. Every start waits for open transactions that have changed any table's definition, because it
+checks which tables have `DATA CAPTURE CHANGES`.
 
 ## Development
 
@@ -241,6 +260,10 @@ To debug decoding, capture the log and replay it offline. Captures contain table
 db2json capture ./captures/problem --start-from 5730:371142
 db2json replay ./captures/problem
 ```
+
+A capture has the definitions of the time it was taken, so `replay` stops at rows from before most
+schema changes, and does not notice a renamed column. `capture --unfiltered` also saves the log as
+Db2 gives it without the filter, with the changes to **every** table in the database.
 
 See [docs/architecture.md](docs/architecture.md) for the design and
 [docs/log-format.md](docs/log-format.md) for the log format.

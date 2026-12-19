@@ -16,6 +16,7 @@ pub mod config;
 pub mod decode;
 pub mod event;
 pub mod gaps;
+pub mod history;
 pub mod lri;
 pub mod parser;
 pub mod pipeline;

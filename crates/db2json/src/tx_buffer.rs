@@ -163,7 +163,7 @@ impl TxBuffer {
                     op: Op::Truncate,
                 },
             )?,
-            Body::TableAltered(table) => {
+            Body::TableAltered(table, _) => {
                 self.push(
                     key,
                     Entry {
@@ -289,6 +289,18 @@ impl Transaction {
             .into_iter()
             .flatten()
             .chain(self.entries.into_iter().map(Ok))
+    }
+}
+
+impl Op {
+    /// Whether this is only Db2's own bookkeeping.
+    pub fn is_internal(&self) -> bool {
+        match self {
+            Self::Insert { new: image, .. }
+            | Self::Delete { old: image, .. }
+            | Self::Update { new: image, .. } => *image == OwnedImage::Internal,
+            Self::Truncate | Self::TableAltered | Self::Gap(_) => false,
+        }
     }
 }
 

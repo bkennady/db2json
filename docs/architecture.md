@@ -15,7 +15,8 @@
 | `parser` | Splits a buffer into records and classifies them. Knows nothing about columns. |
 | `tx_buffer` | Holds raw row images per transaction until commit. |
 | `spill` | Puts the changes of large transactions on disk. |
-| `schema` | Table definitions from the catalog, cached by physical table ID. |
+| `schema` | What a table definition is, and the catalog it comes from. |
+| `history` | Which definition each table had at each point in the log. |
 | `parser::dms_row` | Decodes one row image using a table definition. |
 | `decode` | Turns a committed transaction into events. |
 | `pipeline` | Runs the above and connects it to the sink. |
@@ -38,7 +39,8 @@ resumes at the first, and commits up to the second are ignored.
 
 **Rows are decoded at commit.** The definition a row needs may come from DDL earlier in its
 own transaction, which the catalog shows only after commit. Db2 locks a table during DDL,
-so decoding in commit order still applies definitions in the right order per table.
+so decoding in commit order still applies definitions in the right order per table. The schema history
+relies on the same lock: nobody else's rows lie between a DDL record and its commit.
 
 **Compensation records cancel changes one at a time.** `ROLLBACK TO SAVEPOINT` does not
 abort the transaction. It logs a compensation record for each change undone. Dropping
@@ -72,10 +74,36 @@ since `Client` is `!Send`) will feed a merge stage in `pipeline.rs` ahead of `Tx
 merge waits for the slowest partition, and the checkpoint (`checkpoint.rs`) holds a position
 per partition. See TEST_PLAN section 11.
 
-**Definitions come from a schema history** (planned). Today `SchemaCache` asks the live
-catalog, so rows logged before an `ALTER TABLE` can meet the wrong definition. A history of
-layouts keyed by table and LRI (`schema.rs`, used by `decode.rs`, saved with `checkpoint.rs`)
-will replace it. See TEST_PLAN 7.10–7.13.
+**Definitions come from a schema history.** The catalog shows tables as they are now, and the
+log may be older. `history` keeps, for every table (also those the filter leaves out), the LRIs
+at which its definition changed and the definition in between. A row is decoded with the one in
+force at its own LRI.
+
+- *When* a definition changed comes from the log, read ahead to its end **without the filter**,
+  because the filtered log says nothing of `RENAME COLUMN`. *What* it changed to comes from the
+  catalog, read between two such scans. If the second scan shows no change to the table, the
+  loaded definition is the one in force since the last change; otherwise it is loaded again.
+- Reading ahead happens only when there is a reason to. After each read of the log, one query
+  asks which tables have a new `ALTER_TIME`. It comes after the read, so any change that a row
+  in the buffer follows has been committed and shows.
+- That query costs more the more tables there are, so it is left out when the buffer has nothing
+  to decode, for up to 5 seconds. Until it is made, the restart position stays where the last one
+  was: from any later, a restart would not find the record of a change in between.
+- A table in an open DDL transaction is left alone until that ends, since the catalog would
+  make us wait for it. Its first record holds the restart position back.
+- A definition replaced before db2json saw it is **lost**. `ADD COLUMN`, a changed default,
+  `SET`/`DROP NOT NULL` and a longer `VARCHAR` are worked out from the next definition. After
+  anything else the rows stop the process; they are never decoded with a later definition.
+  Dropped tables keep the definition they had.
+- Definitions are loaded many to a query, because Db2 spends far longer preparing a query than
+  finding a table. The query reaches each table through an index, so it does not wait for an open
+  change to a table outside the batch.
+- It is saved beside the checkpoint (`checkpoint.schemas.json`) before any event that depends
+  on it is sent, so it is never behind the checkpoint. On restart, what lies before the restart
+  position is forgotten. A checkpoint older than the history is refused. Without a file it
+  begins at the checkpoint, and is checked against the log like any other.
+- `replay` builds its history from the capture alone, which is filtered and has one catalog. So
+  it cannot show a column rename, and stops where the live reader may have known more.
 
 **Large transactions go to disk whole.** Once a transaction passes the threshold, everything
 it holds is written out as a segment, so memory does not grow with its row count. Undo works

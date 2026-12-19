@@ -2,6 +2,7 @@
 //!
 //! All of the crate's `unsafe` code is here.
 
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::path::Path;
 use std::ptr;
@@ -14,8 +15,12 @@ use crate::decode::{CatalogTable, DataCapture};
 use crate::lri::Lri;
 use crate::parser::TableId;
 use crate::pipeline::{LogSource, Read};
-use crate::replay::{CATALOG_FILE, LOG_FILE, SavedCatalog, SavedTable, tables_to_save};
-use crate::schema::{Catalog, Column, ColumnType, TableSchema};
+use crate::replay::{
+    CATALOG_FILE, LOG_FILE, SavedCatalog, SavedTable, UNFILTERED_FILE, tables_to_save,
+};
+use crate::schema::{
+    AlteredTable, Catalog, Column, ColumnType, Definition, LOAD_BATCH, TableName, TableSchema,
+};
 
 /// API level whose structure layouts we use. Works against Db2 11.5.8 and later.
 const API_VERSION: u32 = ffi::db2Version11580;
@@ -270,7 +275,12 @@ impl Client {
     }
 
     pub fn log_range(&mut self) -> anyhow::Result<LogRange> {
-        let (info, _) = self.read_log(ffi::DB2READLOG_QUERY, None, &mut [])?;
+        let (info, _) = self.read_log(
+            ffi::DB2READLOG_QUERY,
+            ffi::DB2READLOG_FILTER_ON,
+            None,
+            &mut [],
+        )?;
         Ok(LogRange {
             activation: lri(info.initialLRI)?,
             current: lri(info.nextStartLRI)?,
@@ -281,6 +291,7 @@ impl Client {
     fn read_log(
         &mut self,
         action: u32,
+        filter: u32,
         from: Option<Lri>,
         buffer: &mut [u8],
     ) -> anyhow::Result<(ffi::db2ReadLogInfoStruct, i32)> {
@@ -304,7 +315,7 @@ impl Client {
             },
             poLogBuffer: buffer.as_mut_ptr().cast(),
             iLogBufferSize: buffer_size,
-            iFilterOption: ffi::DB2READLOG_FILTER_ON,
+            iFilterOption: filter,
             poReadLogInfo: &mut info,
             piMinRequiredLRI: ptr::null_mut(),
             piStartTime: ptr::null_mut(),
@@ -351,22 +362,38 @@ impl Client {
         Ok((info, code))
     }
 
-    /// Saves the log from `from` to its current end, with table definitions.
-    pub fn capture(&mut self, from: Lri, dir: &Path, purescale: bool) -> anyhow::Result<()> {
+    /// Reads from `from` to the current end of the log, and returns where that is.
+    fn read_to_end(&mut self, filter: u32, from: Lri) -> anyhow::Result<(Vec<u8>, Lri)> {
         let (mut log, mut buf, mut next) = (Vec::new(), Vec::new(), from);
         loop {
-            let read = self.read(next, &mut buf)?;
+            let read = self.read_records(filter, next, &mut buf)?;
             log.extend(&buf);
             next = read.next;
             if read.at_end {
-                break;
+                return Ok((log, next));
             }
         }
+    }
+
+    /// Saves the log from `from` to its current end, with table definitions.
+    pub fn capture(
+        &mut self,
+        from: Lri,
+        dir: &Path,
+        purescale: bool,
+        unfiltered: bool,
+    ) -> anyhow::Result<()> {
+        let (log, next) = self.read_to_end(ffi::DB2READLOG_FILTER_ON, from)?;
         // The log is saved first: one that cannot be parsed is what captures are for.
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let log_path = dir.join(LOG_FILE);
         std::fs::write(&log_path, &log)
             .with_context(|| format!("writing {}", log_path.display()))?;
+        if unfiltered {
+            let (log, _) = self.read_to_end(ffi::DB2READLOG_FILTER_OFF, from)?;
+            let path = dir.join(UNFILTERED_FILE);
+            std::fs::write(&path, &log).with_context(|| format!("writing {}", path.display()))?;
+        }
         let ids = tables_to_save(&log).with_context(|| {
             format!(
                 "saved {}, but could not read it to choose table definitions",
@@ -374,9 +401,18 @@ impl Client {
             )
         })?;
         let mut tables = Vec::new();
-        for id in ids {
-            if let Some(definition) = self.load(id)? {
-                tables.push(SavedTable { id, definition });
+        let ids: Vec<_> = ids.into_iter().collect();
+        let mut loaded = Vec::with_capacity(ids.len());
+        for ids in ids.chunks(LOAD_BATCH) {
+            loaded.extend(self.load_all(ids)?);
+        }
+        for (id, definition) in loaded {
+            match definition {
+                Definition::Table(definition) => tables.push(SavedTable { id, definition }),
+                Definition::Unreadable { name, reason } => {
+                    tracing::warn!(%name, reason, "left a table out of the capture");
+                }
+                Definition::Gone => {}
             }
         }
         let catalog = SavedCatalog {
@@ -429,11 +465,11 @@ fn lri(raw: ffi::db2LRI) -> anyhow::Result<Lri> {
     Ok(Lri::new(raw.part1, raw.part2))
 }
 
-impl LogSource for Client {
-    fn read(&mut self, from: Lri, buf: &mut Vec<u8>) -> anyhow::Result<Read> {
+impl Client {
+    fn read_records(&mut self, filter: u32, from: Lri, buf: &mut Vec<u8>) -> anyhow::Result<Read> {
         buf.resize(self.buffer_bytes as usize, 0);
         let (info, code) = self
-            .read_log(ffi::DB2READLOG_READ, Some(from), buf)
+            .read_log(ffi::DB2READLOG_READ, filter, Some(from), buf)
             .with_context(|| format!("reading the log from LRI {from}"))?;
         if code == ffi::SQLU_RLOG_LSNS_REUSED as i32 {
             bail!(
@@ -449,49 +485,165 @@ impl LogSource for Client {
     }
 }
 
-impl Catalog for Client {
-    fn load(&mut self, id: TableId) -> anyhow::Result<Option<TableSchema>> {
-        let TableId { tablespace, object } = id;
-        let tables = self.query(&format!(
-            "SELECT TABSCHEMA, TABNAME FROM SYSCAT.TABLES \
-             WHERE TBSPACEID = {tablespace} AND TABLEID = {object} AND TYPE IN ('T', 'S', 'H', 'U') \
-             UNION \
-             SELECT TABSCHEMA, TABNAME FROM SYSCAT.DATAPARTITIONS \
-             WHERE TBSPACEID = {tablespace} AND PARTITIONOBJECTID = {object}"
-        ))?;
-        let Some(row) = tables.into_iter().next() else {
-            return Ok(None);
-        };
-        let [Some(schema), Some(name)] = &row[..] else {
-            bail!("unexpected catalog row {row:?}")
-        };
-        let (schema, name) = (schema.trim_end().to_string(), name.clone());
+impl LogSource for Client {
+    fn read(&mut self, from: Lri, buf: &mut Vec<u8>) -> anyhow::Result<Read> {
+        self.read_records(ffi::DB2READLOG_FILTER_ON, from, buf)
+    }
 
-        let quote = |s: &str| s.replace('\'', "''");
+    fn read_unfiltered(&mut self, from: Lri, buf: &mut Vec<u8>) -> anyhow::Result<Read> {
+        self.read_records(ffi::DB2READLOG_FILTER_OFF, from, buf)
+    }
+}
+
+impl Catalog for Client {
+    fn load(&mut self, id: TableId) -> anyhow::Result<Definition> {
+        let loaded = self.load_all(&[id])?;
+        Ok(loaded
+            .into_iter()
+            .next()
+            .map_or(Definition::Gone, |(_, definition)| definition))
+    }
+
+    fn load_all(&mut self, ids: &[TableId]) -> anyhow::Result<Vec<(TableId, Definition)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // One query for all of them: Db2 takes far longer to prepare a query than to
+        // look up a table. It finds each table through an index, so it does not wait
+        // for changes to tables that are not in `ids`.
+        let wanted: Vec<_> = ids
+            .iter()
+            .map(|id| format!("({}, {})", id.tablespace, id.object))
+            .collect();
         let rows = self.query(&format!(
-            // A distinct type's attributes are with the type, not the column.
-            "SELECT C.COLNAME, COALESCE(D.SOURCENAME, C.TYPENAME), \
+            "WITH W (S, O) AS (VALUES {}), \
+             N (S, O, TABSCHEMA, TABNAME) AS ( \
+             SELECT W.S, W.O, T.TABSCHEMA, T.TABNAME FROM W JOIN SYSCAT.TABLES T \
+             ON T.TBSPACEID = W.S AND T.TABLEID = W.O AND T.TYPE IN ('T', 'S', 'H', 'U') \
+             UNION \
+             SELECT W.S, W.O, P.TABSCHEMA, P.TABNAME FROM W JOIN SYSCAT.DATAPARTITIONS P \
+             ON P.TBSPACEID = W.S AND P.PARTITIONOBJECTID = W.O) \
+             SELECT N.S, N.O, N.TABSCHEMA, N.TABNAME, \
+             C.COLNAME, COALESCE(D.SOURCENAME, C.TYPENAME), \
              COALESCE(D.LENGTH, C.LENGTH), COALESCE(D.SCALE, C.SCALE), C.NULLS, \
              COALESCE(D.CODEPAGE, C.CODEPAGE), \
              CASE C.TYPESTRINGUNITS WHEN 'CODEUNITS32' THEN C.STRINGUNITSLENGTH END \
-             FROM SYSCAT.COLUMNS C LEFT JOIN SYSCAT.DATATYPES D \
+             FROM N LEFT JOIN SYSCAT.COLUMNS C \
+             ON C.TABSCHEMA = N.TABSCHEMA AND C.TABNAME = N.TABNAME \
+             LEFT JOIN SYSCAT.DATATYPES D \
              ON D.TYPESCHEMA = C.TYPESCHEMA AND D.TYPENAME = C.TYPENAME \
              AND C.TYPESCHEMA <> 'SYSIBM' \
-             WHERE C.TABSCHEMA = '{}' AND C.TABNAME = '{}' ORDER BY C.COLNO",
-            quote(&schema),
-            quote(&name)
+             ORDER BY N.S, N.O, N.TABSCHEMA, N.TABNAME, C.COLNO",
+            // A distinct type's attributes are with the type, not the column.
+            wanted.join(", ")
         ))?;
-        let columns = rows
-            .into_iter()
-            .map(column)
-            .collect::<anyhow::Result<_>>()
-            .with_context(|| format!("reading the definition of {schema}.{name}"))?;
-        Ok(Some(TableSchema {
-            schema,
-            name,
-            columns,
-        }))
+        let mut found = definitions(rows)?;
+        Ok(ids
+            .iter()
+            .map(|&id| (id, found.remove(&id).unwrap_or(Definition::Gone)))
+            .collect())
     }
+
+    fn altered_since(&mut self, since: Option<&str>) -> anyhow::Result<Vec<AlteredTable>> {
+        // ALTER_TIME is local time, which can step back an hour.
+        let recent = match since {
+            Some(time) => format!("AND T.ALTER_TIME > TIMESTAMP('{time}') - 1 DAY"),
+            None => String::new(),
+        };
+        // Table space 0 holds the catalog. A partitioned table has no object of its
+        // own, only its partitions do. UR, because a reader would otherwise wait for
+        // every transaction that has changed any table.
+        let rows = self.query(&format!(
+            "SELECT T.TBSPACEID, T.TABLEID, T.TABSCHEMA, T.TABNAME, T.ALTER_TIME \
+             FROM SYSCAT.TABLES T \
+             WHERE T.TYPE IN ('T', 'S', 'H', 'U') AND T.TBSPACEID > 0 {recent} \
+             UNION \
+             SELECT P.TBSPACEID, P.PARTITIONOBJECTID, T.TABSCHEMA, T.TABNAME, T.ALTER_TIME \
+             FROM SYSCAT.DATAPARTITIONS P JOIN SYSCAT.TABLES T \
+             ON T.TABSCHEMA = P.TABSCHEMA AND T.TABNAME = P.TABNAME \
+             WHERE T.TYPE IN ('T', 'S', 'H', 'U') AND P.TBSPACEID > 0 {recent} \
+             WITH UR"
+        ))?;
+        let mut tables = Vec::with_capacity(rows.len());
+        for row in rows {
+            let [
+                Some(tablespace),
+                Some(object),
+                Some(schema),
+                Some(name),
+                Some(time),
+            ] = &row[..]
+            else {
+                bail!("unexpected catalog row {row:?}")
+            };
+            // TABLEID is a SMALLINT, so IDs above 32767 come out negative. The second
+            // half of the query lists those tables too, with the real ID.
+            let (Ok(tablespace), Ok(object)) = (tablespace.trim().parse(), object.trim().parse())
+            else {
+                continue;
+            };
+            tables.push(AlteredTable {
+                id: TableId { tablespace, object },
+                name: TableName {
+                    schema: schema.trim_end().to_string(),
+                    name: name.clone(),
+                },
+                alter_time: time.trim().to_string(),
+            });
+        }
+        Ok(tables)
+    }
+}
+
+/// Puts together the rows of `load_all`, one for each column of each table.
+fn definitions(rows: Vec<Vec<Option<String>>>) -> anyhow::Result<HashMap<TableId, Definition>> {
+    let mut tables: HashMap<TableId, (TableName, anyhow::Result<Vec<Column>>)> = HashMap::new();
+    for mut row in rows {
+        anyhow::ensure!(row.len() == 11, "unexpected catalog row {row:?}");
+        let attributes = row.split_off(4);
+        let [Some(tablespace), Some(object), Some(schema), Some(name)] = &row[..] else {
+            bail!("unexpected catalog row {row:?}")
+        };
+        let id = TableId {
+            tablespace: number(name, "TBSPACEID", tablespace)?,
+            object: number(name, "TABLEID", object)?,
+        };
+        let name = TableName {
+            schema: schema.trim_end().to_string(),
+            name: name.clone(),
+        };
+        let (known, columns) = tables
+            .entry(id)
+            .or_insert_with(|| (name.clone(), Ok(Vec::new())));
+        // A partition being detached can be listed under two names. The first is taken.
+        if *known != name {
+            continue;
+        }
+        // Without a column name, the table has no columns.
+        if attributes[0].is_some()
+            && let Ok(so_far) = columns
+        {
+            match column(attributes) {
+                Ok(column) => so_far.push(column),
+                Err(e) => *columns = Err(e),
+            }
+        }
+    }
+    // Every table is loaded, also those the filter leaves out, so one that cannot be
+    // read must not stop us here.
+    Ok(tables
+        .into_iter()
+        .map(|(id, (name, columns))| {
+            let definition = match columns {
+                Ok(columns) => Definition::Table(TableSchema { name, columns }),
+                Err(e) => Definition::Unreadable {
+                    name,
+                    reason: format!("{e:#}"),
+                },
+            };
+            (id, definition)
+        })
+        .collect())
 }
 
 fn column(row: Vec<Option<String>>) -> anyhow::Result<Column> {

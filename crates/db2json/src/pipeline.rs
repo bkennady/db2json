@@ -41,6 +41,10 @@ pub struct Read {
 pub trait LogSource: Catalog {
     /// Replaces the contents of `buf` with the records at and after `from`.
     fn read(&mut self, from: Lri, buf: &mut Vec<u8>) -> anyhow::Result<Read>;
+
+    /// As `read`, but every record, with the prefix used when the log filter is
+    /// off. See [`parser::unfiltered`].
+    fn read_unfiltered(&mut self, from: Lri, buf: &mut Vec<u8>) -> anyhow::Result<Read>;
 }
 
 enum Message {
@@ -117,6 +121,16 @@ fn read_log<S: LogSource>(
             "db2ReadLog returned nothing from LRI {next} without reaching the end of the log; \
              if LOG_BUFFER_BYTES is set, raise it"
         );
+        let floor = transactions.oldest_open().unwrap_or(next);
+        if !decoder
+            .history
+            .update(source, &buf, read.next, floor, stop)?
+        {
+            return Ok(());
+        }
+        // A definition change still waiting for its commit, or not looked for yet,
+        // holds the restart point back as a row would.
+        let history_needs = decoder.history.oldest_needed();
         for record in parser::records(&buf) {
             let record = record.with_context(|| format!("parsing the log after LRI {next}"))?;
             order.check(&record)?;
@@ -130,7 +144,7 @@ fn read_log<S: LogSource>(
             // Giving up part-way is safe: the checkpoint moves only on `Committed`.
             let mut abandoned = false;
             let mut chunk = Vec::new();
-            let decoded = decoder.decode(tx, source, &mut |event| {
+            let decoded = decoder.decode(tx, &mut |event| {
                 chunk.push(event);
                 abandoned = stop.load(Ordering::Relaxed)
                     || (chunk.len() >= options.batch_size
@@ -145,7 +159,7 @@ fn read_log<S: LogSource>(
             }
             decoded?;
             committed = Some(commit_lri);
-            let restart = transactions.oldest_open().unwrap_or(commit_lri);
+            let restart = oldest(transactions.oldest_open(), history_needs, commit_lri);
             let done = Message::Committed(Position { restart, committed });
             if (!chunk.is_empty() && out.blocking_send(Message::Events(chunk)).is_err())
                 || out.blocking_send(done).is_err()
@@ -155,7 +169,7 @@ fn read_log<S: LogSource>(
         }
         next = read.next;
         if read.at_end {
-            let restart = transactions.oldest_open().unwrap_or(next);
+            let restart = oldest(transactions.oldest_open(), history_needs, next);
             if out
                 .blocking_send(Message::Idle(Position { restart, committed }))
                 .is_err()
@@ -168,6 +182,14 @@ fn read_log<S: LogSource>(
         }
     }
     Ok(())
+}
+
+/// Where reading must resume: the oldest open change, or `reached` if it is earlier.
+fn oldest(transaction: Option<Lri>, definition: Option<Lri>, reached: Lri) -> Lri {
+    [transaction, definition]
+        .into_iter()
+        .flatten()
+        .fold(reached, Lri::min)
 }
 
 /// Sleeps for `interval`, or until `interrupted` says to stop.
@@ -239,9 +261,10 @@ mod tests {
     use super::*;
     use crate::decode::{OnDecodeError, TableFilter};
     use crate::gaps::{DataGap, GapKind, IgnoredGaps};
+    use crate::history::History;
     use crate::parser::TableId;
     use crate::parser::testing::{dms, record, record_on, row};
-    use crate::schema::{Column, ColumnType, SchemaCache, TableSchema};
+    use crate::schema::{AlteredTable, Column, ColumnType, Definition, TableName, TableSchema};
     use crate::topology::Topology;
 
     /// Serves one record per read, then reports the end of the log.
@@ -255,10 +278,10 @@ mod tests {
     }
 
     impl Catalog for FakeLog {
-        fn load(&mut self, _: TableId) -> anyhow::Result<Option<TableSchema>> {
+        fn load(&mut self, _: TableId) -> anyhow::Result<Definition> {
             self.loads += 1;
             if self.dropped {
-                return Ok(None);
+                return Ok(Definition::Gone);
             }
             let ty = ColumnType::Integer;
             let columns = vec![Column {
@@ -266,11 +289,17 @@ mod tests {
                 ty,
                 nullable: false,
             }];
-            Ok(Some(TableSchema {
-                schema: "S".into(),
-                name: "T".into(),
+            Ok(Definition::Table(TableSchema {
+                name: TableName {
+                    schema: "S".into(),
+                    name: "T".into(),
+                },
                 columns,
             }))
+        }
+
+        fn altered_since(&mut self, _: Option<&str>) -> anyhow::Result<Vec<AlteredTable>> {
+            Ok(vec![])
         }
     }
 
@@ -294,6 +323,14 @@ mod tests {
                     })
                 }
             }
+        }
+
+        fn read_unfiltered(&mut self, from: Lri, buf: &mut Vec<u8>) -> anyhow::Result<Read> {
+            buf.clear();
+            Ok(Read {
+                next: from,
+                at_end: true,
+            })
         }
     }
 
@@ -343,7 +380,8 @@ mod tests {
             filter: TableFilter::default(),
             on_error: OnDecodeError::Halt,
             ignore_gaps: IgnoredGaps::default(),
-            schemas: SchemaCache::default(),
+            history: History::new(Lri::new(1, 0)),
+            skipped: Default::default(),
             topology: Topology::SingleMember,
         }
     }
@@ -815,7 +853,7 @@ mod tests {
     }
 
     impl Catalog for ScriptedLog {
-        fn load(&mut self, id: TableId) -> anyhow::Result<Option<TableSchema>> {
+        fn load(&mut self, id: TableId) -> anyhow::Result<Definition> {
             let mut log = FakeLog {
                 records: vec![],
                 stop: self.stop.clone(),
@@ -823,6 +861,10 @@ mod tests {
                 dropped: false,
             };
             log.load(id)
+        }
+
+        fn altered_since(&mut self, _: Option<&str>) -> anyhow::Result<Vec<AlteredTable>> {
+            Ok(vec![])
         }
     }
 
@@ -841,6 +883,14 @@ mod tests {
                 buf.extend(bytes);
             }
             Ok(read)
+        }
+
+        fn read_unfiltered(&mut self, from: Lri, buf: &mut Vec<u8>) -> anyhow::Result<Read> {
+            buf.clear();
+            Ok(Read {
+                next: from,
+                at_end: true,
+            })
         }
     }
 
@@ -967,14 +1017,22 @@ mod tests {
             reads: Arc<std::sync::atomic::AtomicUsize>,
         }
         impl Catalog for Counting {
-            fn load(&mut self, id: TableId) -> anyhow::Result<Option<TableSchema>> {
+            fn load(&mut self, id: TableId) -> anyhow::Result<Definition> {
                 self.log.load(id)
+            }
+
+            fn altered_since(&mut self, _: Option<&str>) -> anyhow::Result<Vec<AlteredTable>> {
+                Ok(vec![])
             }
         }
         impl LogSource for Counting {
             fn read(&mut self, from: Lri, buf: &mut Vec<u8>) -> anyhow::Result<Read> {
                 self.reads.fetch_add(1, Ordering::Relaxed);
                 self.log.read(from, buf)
+            }
+
+            fn read_unfiltered(&mut self, from: Lri, buf: &mut Vec<u8>) -> anyhow::Result<Read> {
+                self.log.read_unfiltered(from, buf)
             }
         }
         let stop = Arc::new(AtomicBool::new(false));
