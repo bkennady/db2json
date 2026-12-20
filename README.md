@@ -251,8 +251,9 @@ checks on it without Db2.
 `scripts/matrix.py` starts a throwaway Db2 of each version, runs the workloads in
 `tests/fixtures/` while db2json reads the log, and compares the events with the checked-in ones.
 It prints one line per case and writes logs and diffs to `target/matrix/`. `--all` runs every
-version in `docker/db2-versions.txt`, `--e2e` adds the end-to-end tests, `--keep --case NAME`
-reruns one case quickly, and `--prune` deletes the images it downloaded, about 5 GB each.
+version in `docker/db2-versions.txt`. `--e2e` adds the end-to-end tests, on the same Db2, and
+`--e2e-only` runs just those. `--keep --case NAME` reruns one case quickly, and `--prune` deletes
+the images it downloaded, about 5 GB each.
 
 Connecting to Db2 requires the `db2` feature, which needs IBM's headers and `libdb2.so`. None of
 IBM's files are in this repository. There are three ways to get them:

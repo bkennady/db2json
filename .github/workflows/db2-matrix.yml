@@ -54,22 +54,28 @@ jobs:
       fail-fast: false
       matrix:
         version: ${{ fromJSON(needs.versions.outputs.list) }}
+        # Side by side, each with a Db2 of its own: the end-to-end tests take as long as
+        # everything else together.
+        part: [workloads, e2e]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Two Db2 images do not fit beside what the runner comes with.
       - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
       - run: rustup show active-toolchain || rustup toolchain install
-      - run: scripts/matrix.py ${{ matrix.version }} --e2e
+      - if: matrix.part == 'e2e'
+        run: scripts/matrix.py ${{ matrix.version }} --e2e-only
+      - if: matrix.part == 'workloads'
+        run: scripts/matrix.py ${{ matrix.version }}
       # New seeds each time; the log names them, and a failure leaves its capture below.
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && matrix.part == 'workloads' }}
         run: scripts/random_workload.py ${{ matrix.version }} --runs ${{ github.event_name == 'pull_request' && 3 || 10 }}
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && matrix.part == 'workloads' }}
         run: scripts/large_transaction.py ${{ matrix.version }}
       # Workloads are synthetic, so captures of them hold nobody's data.
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: matrix-${{ matrix.version }}
+          name: matrix-${{ matrix.version }}-${{ matrix.part }}
           path: |
             target/matrix
             target/random
