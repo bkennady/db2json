@@ -15,7 +15,7 @@ use tokio::sync::mpsc::error::TryRecvError;
 
 use crate::checkpoint::{CheckpointStore, Position};
 use crate::decode::Decoder;
-use crate::event::ChangeEvent;
+use crate::event::Change;
 use crate::lri::Lri;
 use crate::parser;
 use crate::schema::Catalog;
@@ -49,7 +49,7 @@ pub trait LogSource: Catalog {
 
 enum Message {
     /// Part of a committed transaction.
-    Events(Vec<ChangeEvent>),
+    Events(Vec<Change>),
     /// The transaction's events have all been sent.
     Committed(Position),
     /// Nothing left to read.
@@ -211,7 +211,7 @@ async fn deliver(
     start: Position,
     batch_size: usize,
 ) -> Result<(), SinkError> {
-    let mut pending: Vec<ChangeEvent> = Vec::new();
+    let mut pending: Vec<Change> = Vec::new();
     let mut saved = start;
     let mut reached = start;
     let mut last_save = Instant::now();
@@ -260,6 +260,7 @@ mod tests {
 
     use super::*;
     use crate::decode::{OnDecodeError, TableFilter};
+    use crate::event::ChangeEvent;
     use crate::gaps::{DataGap, GapKind, IgnoredGaps};
     use crate::history::History;
     use crate::parser::TableId;
@@ -342,12 +343,12 @@ mod tests {
 
     #[async_trait]
     impl EventSink for Collect {
-        async fn send_batch(&mut self, events: &[ChangeEvent]) -> Result<(), SinkError> {
+        async fn send_batch(&mut self, changes: &[Change]) -> Result<(), SinkError> {
             let mut sent = self.events.lock().unwrap();
             if self.fail_after.is_some_and(|n| sent.len() >= n) {
                 return Err(SinkError::Interrupted);
             }
-            sent.extend_from_slice(events);
+            sent.extend(changes.iter().map(|c| c.event.clone()));
             Ok(())
         }
     }
@@ -776,12 +777,12 @@ mod tests {
 
     #[async_trait]
     impl EventSink for CheckBeforeAccepting {
-        async fn send_batch(&mut self, events: &[ChangeEvent]) -> Result<(), SinkError> {
+        async fn send_batch(&mut self, changes: &[Change]) -> Result<(), SinkError> {
             let saved = CheckpointStore::new(&self.store, "DB")
                 .load()
                 .unwrap()
                 .and_then(|p| p.committed);
-            let lris = events.iter().map(|e| e.metadata.lri).collect();
+            let lris = changes.iter().map(|c| c.event.metadata.lri).collect();
             self.seen.lock().unwrap().push((saved, lris));
             Ok(())
         }
@@ -920,7 +921,12 @@ mod tests {
         let mut sent = vec![];
         while let Ok(message) = rx.try_recv() {
             sent.push(match message {
-                Message::Events(events) => Sent::Events(ids(&events)),
+                Message::Events(events) => Sent::Events(
+                    events
+                        .iter()
+                        .map(|c| c.event.after.as_ref().unwrap()["ID"].as_i64().unwrap())
+                        .collect(),
+                ),
                 Message::Committed(position) => Sent::Committed(position),
                 Message::Idle(position) => Sent::Idle(position),
             });

@@ -72,7 +72,7 @@ These change the scope of everything after. Answer them before phase 2.
 | D3 | Database code page? | Only 1208, 819 and 1252 are supported. |
 | D4 | Do captured tables hold LOB, XML or LONG columns whose values the receiver needs? | Out-of-row values are emitted as null and listed in `unavailable_columns`. Following LOB records is new parser work (8.22). |
 | D5 | How does the receiver get the rows that existed before db2json started? | There is no snapshot. Either build one, or load the receiver another way and start db2json from a position taken before that load. |
-| D6 | What is the real sink? | Only stdout and a generic HTTP POST exist. The receiver must deduplicate on `lri` + `tx_seq`. |
+| D6 | What is the real sink? | Stdout, a generic HTTP POST and Kafka in Debezium's format exist. The receiver must deduplicate on `lri` + `tx_seq`. |
 | D7 | Are `LOAD`, `NOT LOGGED INITIALLY` or `REORG ... RESETDICTIONARY` part of normal operations on captured tables? | Each stops db2json by design. If they are routine, a resync procedure is needed, not just a rule in `IGNORE_GAPS`. |
 | D8 | Will the DBAs grant DBADM or SYSADM to the reader? | `db2ReadLog` needs it, and label-based access control does not apply to log reads. |
 | D9 | How many tables, what peak log rate (MB/s), what is the largest transaction, how long are archive logs kept? | Sets the targets for phase 4. |
@@ -472,7 +472,8 @@ Build only what D4 to D7 require.
   fetch by key after the fact and say so in the event. `NOT LOGGED` LOBs can never come from the
   log.
 - **Sinks (D6).** If the target is Kafka or a queue, a native sink with its own acknowledgement
-  semantics is safer than an HTTP bridge. The `EventSink` trait is the right seam.
+  semantics is safer than an HTTP bridge. The `EventSink` trait is the right seam. Kafka is
+  done, in Debezium's format (`SINK_MODE=kafka`); TLS and SASL have not been tried against a broker.
 - **Heartbeat events.** So a receiver can tell an idle database from a dead reader.
 - **Schema change events.** The history knows when a definition changed; receivers that keep
   typed tables need to be told.

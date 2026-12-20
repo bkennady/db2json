@@ -10,7 +10,7 @@ FROM ${DB2_IMAGE} AS build
 ARG DB2_HOME
 ENV DB2_HOME=${DB2_HOME}
 USER root
-RUN dnf install -y --setopt=install_weak_deps=False clang gcc && dnf clean all
+RUN dnf install -y --setopt=install_weak_deps=False clang gcc make perl && dnf clean all
 ENV RUSTUP_HOME=/opt/rust CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
 RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
 WORKDIR /src
@@ -21,8 +21,8 @@ COPY . .
 # them, so after a build of a newer checkout it would take an older one for already built.
 RUN --mount=type=cache,target=/opt/cargo/registry --mount=type=cache,target=/src/target \
     find . -path ./target -prune -o -type f -exec touch {} + \
- && cargo clippy --locked --workspace --all-targets --features db2json/db2 -- -D warnings \
- && cargo build --locked --release --features db2 \
+ && cargo clippy --locked --workspace --all-targets --features db2json/db2,db2json/kafka -- -D warnings \
+ && cargo build --locked --release --features db2,kafka \
  && cp target/release/db2json /usr/local/bin/db2json
 
 FROM ${DB2_IMAGE}

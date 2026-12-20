@@ -185,6 +185,25 @@ impl Definition {
     }
 }
 
+/// What the catalog says of one table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loaded {
+    pub id: TableId,
+    pub definition: Definition,
+    /// The columns of the primary key, in key order. Empty without one.
+    pub key: Vec<String>,
+}
+
+/// What a sink may need to know of an event's table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableInfo {
+    /// The definition in force when the row was written.
+    pub schema: TableSchema,
+    /// The columns of the primary key, in key order. Empty without one, `None` if
+    /// it is not known.
+    pub key: Option<Vec<String>>,
+}
+
 /// When a table was last altered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlteredTable {
@@ -192,6 +211,9 @@ pub struct AlteredTable {
     pub name: TableName,
     /// `SYSCAT.TABLES.ALTER_TIME`, as Db2 writes it.
     pub alter_time: String,
+    /// How many columns the primary key has. `alter_time` does not show a key that was
+    /// dropped.
+    pub key_columns: usize,
 }
 
 /// Most tables to pass to [`Catalog::load_all`] at once.
@@ -202,12 +224,21 @@ pub trait Catalog {
     /// What the table is now. Waits for a transaction that is changing it.
     fn load(&mut self, id: TableId) -> anyhow::Result<Definition>;
 
-    /// What each of `ids` is now, as `load` would say.
-    fn load_all(&mut self, ids: &[TableId]) -> anyhow::Result<Vec<(TableId, Definition)>> {
-        ids.iter().map(|&id| Ok((id, self.load(id)?))).collect()
+    /// What each of `ids` is now, as `load` would say, with its primary key. A
+    /// catalog that does not override this has no keys.
+    fn load_all(&mut self, ids: &[TableId]) -> anyhow::Result<Vec<Loaded>> {
+        ids.iter()
+            .map(|&id| {
+                Ok(Loaded {
+                    id,
+                    definition: self.load(id)?,
+                    key: Vec::new(),
+                })
+            })
+            .collect()
     }
 
-    /// At least every table created or altered after `since`, or every table
+    /// At least every table created or altered, or whose key was dropped, after `since`, or every table
     /// without it. Includes changes not yet committed, and does not wait.
     fn altered_since(&mut self, since: Option<&str>) -> anyhow::Result<Vec<AlteredTable>>;
 }

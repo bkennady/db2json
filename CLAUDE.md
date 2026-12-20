@@ -11,6 +11,8 @@ cargo test                                          # offline; run after every c
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all
 cargo test --test e2e_cdc -- --ignored              # Docker; run after touching client, pipeline or checkpoint
+cargo test --features kafka                         # run after touching sink/kafka.rs; also clippy
+cargo test --test e2e_debezium -- --ignored         # Docker; run after touching debezium.rs, sink/kafka.rs or primary keys
 scripts/check-db2.sh                                # clippy with --features db2
 scripts/matrix.py 12.1.6.0                          # Docker; every workload, live and replayed; one line per case
 scripts/matrix.py 11.5.9.0 12.1.6.0 --e2e           # the same plus e2e_cdc, on other Db2 versions

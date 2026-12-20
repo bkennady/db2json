@@ -1420,7 +1420,7 @@ mod restart {
     use async_trait::async_trait;
     use db2json::checkpoint::{CheckpointStore, Position};
     use db2json::decode::{Decoder, OnDecodeError, TableFilter};
-    use db2json::event::ChangeEvent;
+    use db2json::event::{Change, ChangeEvent};
     use db2json::gaps::IgnoredGaps;
     use db2json::history::History;
     use db2json::lri::Lri;
@@ -1522,12 +1522,12 @@ mod restart {
 
     #[async_trait]
     impl EventSink for FailingSink {
-        async fn send_batch(&mut self, events: &[ChangeEvent]) -> Result<(), SinkError> {
+        async fn send_batch(&mut self, changes: &[Change]) -> Result<(), SinkError> {
             let mut accepted = self.accepted.lock().unwrap();
-            if accepted.len() + events.len() > self.limit {
+            if accepted.len() + changes.len() > self.limit {
                 return Err(SinkError::Failed(anyhow::anyhow!("receiver went away")));
             }
-            accepted.extend_from_slice(events);
+            accepted.extend(changes.iter().map(|c| c.event.clone()));
             Ok(())
         }
     }

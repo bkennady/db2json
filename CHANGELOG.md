@@ -12,6 +12,10 @@ Versions below 1.0 promise no stability beyond that. 1.0 will mean that the go-l
 
 ## Unreleased
 
+- New sink, `SINK_MODE=kafka`: events in Debezium's format, with the primary key as the message key.
+  Its message shape is in the README under "Kafka". The JSON of the other sinks is unchanged.
+- Schema history: an epoch may have `key`, the primary key's columns, and a table `key_outdated`. The
+  version stays 1. A history without them is still read, and the keys are loaded when first needed.
 - `ROLLBACK TO SAVEPOINT`: each undo now cancels exactly the change its log record names. If
   db2json should have read that change and did not find it, it stops with a data gap of the new
   kind `unmatched_undo` (exit status 3). It used to carry on, and could have emitted a row that was

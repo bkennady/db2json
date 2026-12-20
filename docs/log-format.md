@@ -253,6 +253,8 @@ log read with the filter off), and by hand on 11.5.9 for the records marked *.
 | **`RENAME COLUMN`** * | **nothing** | that column | moves |
 | `RENAME TABLE` | 122 | every column, under the old name | **stays** |
 | `REORG` | DOM 35 | no | stays |
+| `ADD PRIMARY KEY` (12.1.6, by hand) | not looked at | not looked at | moves |
+| `DROP PRIMARY KEY` (12.1.6, by hand) | not looked at | not looked at | **stays**; `INVALIDATE_TIME` moves and `KEYCOLUMNS` becomes 0 |
 | `CREATE INDEX`, `COMMENT`, `GRANT`, `RUNSTATS` | nothing about the definition | no | stays |
 
 - A change to a partitioned table logs its record for **each partition's** object.

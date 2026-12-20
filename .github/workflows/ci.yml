@@ -23,6 +23,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets --features kafka -- -D warnings
+      - run: cargo test --locked --features kafka
 
   # The code behind `--features db2`, which the job above does not compile. IBM's
   # headers come out of the Db2 image each time and are not cached: they may not be

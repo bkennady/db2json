@@ -25,7 +25,7 @@ use crate::lri::Lri;
 use crate::parser::unfiltered::{self, Change};
 use crate::parser::{self, Alteration, Body, LogStream, TableId, Tid};
 use crate::pipeline::LogSource;
-use crate::schema::{AlteredTable, Definition, LOAD_BATCH, TableName, TableSchema};
+use crate::schema::{AlteredTable, Definition, LOAD_BATCH, Loaded, TableName, TableSchema};
 
 const VERSION: u32 = 1;
 /// How long the catalog may go unasked while the log brings nothing to decode. Until
@@ -102,6 +102,11 @@ struct Epoch {
     /// The table's name, if that is all that is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<TableName>,
+    /// The primary key's columns, as they were named in this stretch. `None` if not
+    /// loaded. Not part of the definition: rows read the same with any key, and the
+    /// log has no record of a change to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +116,11 @@ struct Timeline {
     alter_time: Option<String>,
     /// Never empty, in log order. The first has position 0:0.
     epochs: Vec<Epoch>,
+    /// The catalog showed another number of key columns than the last epoch has. The
+    /// change may not be committed, and loading the table would wait for it, so that is
+    /// left until a row needs the key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    key_outdated: bool,
 }
 
 impl Timeline {
@@ -123,7 +133,9 @@ impl Timeline {
                 start: Start::Beginning,
                 definition: None,
                 name: None,
+                key: None,
             }],
+            key_outdated: false,
         }
     }
 
@@ -171,8 +183,25 @@ impl Timeline {
                 start,
                 definition: gone.then_some(Definition::Gone),
                 name: None,
+                key: None,
             },
         );
+    }
+
+    /// Whether a row of the table needs its key loaded: it changed, or the history was
+    /// written before keys were kept.
+    fn lacks_key(&self) -> bool {
+        self.epochs.last().is_some_and(|e| {
+            (self.key_outdated || e.key.is_none()) && e.definition != Some(Definition::Gone)
+        })
+    }
+
+    /// The key in the epoch of `lri`, or in the next that has one: a definition
+    /// worked out from a later one has the later one's column names.
+    fn key(&self, lri: Lri) -> Option<&[String]> {
+        self.epochs[self.at(lri)..]
+            .iter()
+            .find_map(|e| e.key.as_deref())
     }
 
     fn in_force(&self, lri: Lri) -> InForce<'_> {
@@ -467,6 +496,13 @@ impl History {
             .map_or(InForce::Gone, |t| t.in_force(lri)))
     }
 
+    /// The columns of `table`'s primary key for a record at `lri`: empty without a
+    /// key, `None` if it is not known. This is the last key seen under that
+    /// definition, so a key changed since may be newer than the record.
+    pub fn key(&self, table: TableId, lri: Lri) -> Option<&[String]> {
+        self.tables.get(&table)?.key(lri)
+    }
+
     /// The latest position from which a restart still finds every definition change,
     /// if that is before what has been read. It is the first change of the oldest
     /// open transaction that changes a definition, or the start of the log that has
@@ -497,7 +533,7 @@ impl History {
             return Ok(true);
         }
         let mut needed = false;
-        let mut wanted = BTreeSet::new();
+        let mut with_rows = BTreeSet::new();
         let mut scan = !self.scan.open.is_empty() && self.scanned < next;
         for record in parser::records(buf) {
             // Reported when the record is read for its changes.
@@ -509,9 +545,7 @@ impl History {
                 | Body::Truncate { table, .. }
                 | Body::Gap { table, .. } => {
                     needed = true;
-                    if !self.tables.contains_key(&table) {
-                        wanted.insert(table);
-                    }
+                    with_rows.insert(table);
                 }
                 Body::TableAltered(table, _) => {
                     needed = true;
@@ -534,9 +568,21 @@ impl History {
         // Asked after the read, so a change that any record in `buf` follows has
         // been committed and shows.
         let latest = self.tables.values().filter_map(|t| t.alter_time.as_deref());
-        let altered: BTreeMap<TableId, AlteredTable> = source
+        let listed = source
             .altered_since(latest.max())
-            .context("looking for altered tables")?
+            .context("looking for altered tables")?;
+        let mut outdated = false;
+        for table in &listed {
+            if let Some(known) = self.tables.get_mut(&table.id)
+                && !known.key_outdated
+                && let Some(key) = &known.last().key
+                && key.len() != table.key_columns
+            {
+                known.key_outdated = true;
+                outdated = true;
+            }
+        }
+        let altered: BTreeMap<TableId, AlteredTable> = listed
             .into_iter()
             .filter(|t| {
                 self.tables
@@ -545,11 +591,17 @@ impl History {
             })
             .map(|t| (t.id, t))
             .collect();
+        let mut wanted: BTreeSet<_> = with_rows
+            .into_iter()
+            .filter(|id| self.tables.get(id).is_none_or(Timeline::lacks_key))
+            .collect();
         if scan || !wanted.is_empty() || !altered.is_empty() {
             wanted.extend(altered.keys());
             if !self.load(source, wanted, &altered, floor, stop)? {
                 return Ok(false);
             }
+            self.save()?;
+        } else if outdated {
             self.save()?;
         }
         self.scanned = self.scanned.max(next);
@@ -603,13 +655,21 @@ impl History {
             }
             found.names.extend(since.names.iter().cloned());
             wanted.clear();
-            for (id, definition) in loaded {
+            for Loaded {
+                id,
+                definition,
+                key,
+            } in loaded
+            {
                 let renamed = |(_, name): &(Lri, TableName)| Some(name) == definition.name();
                 if since.altered.contains(&id) || since.names.iter().any(renamed) {
                     wanted.insert(id);
                     continue;
                 }
                 self.assign(id, definition, &found.names, floor);
+                let timeline = self.timeline(id);
+                timeline.last().key = Some(key);
+                timeline.key_outdated = false;
                 if let Some(table) = altered.get(&id) {
                     self.timeline(id).alter_time = Some(table.alter_time.clone());
                 }
@@ -744,6 +804,7 @@ impl History {
                             start: Start::Unexplained,
                             definition,
                             name: None,
+                            key: None,
                         });
                     }
                 };
@@ -858,6 +919,7 @@ mod tests {
                     name: "T".into(),
                 },
                 alter_time: self.alter_time.to_string(),
+                key_columns: 0,
             }])
         }
     }
@@ -1078,6 +1140,130 @@ mod tests {
         assert_eq!(column(&resumed, 15).unwrap(), "B");
         let error = resumed.in_force(T, at(11)).unwrap_err().to_string();
         assert!(error.contains("older than the schema history"), "{error}");
+    }
+
+    /// A database whose only table has a primary key.
+    struct Keyed {
+        db: Db,
+        key: &'static str,
+        /// `DROP PRIMARY KEY` has run, if not committed.
+        dropped: bool,
+    }
+
+    impl Keyed {
+        fn new() -> Self {
+            Self {
+                db: Db::new(),
+                key: "A",
+                dropped: false,
+            }
+        }
+    }
+
+    impl Catalog for Keyed {
+        fn load(&mut self, id: TableId) -> anyhow::Result<Definition> {
+            self.db.load(id)
+        }
+        fn load_all(&mut self, ids: &[TableId]) -> anyhow::Result<Vec<Loaded>> {
+            let mut loaded = self.db.load_all(ids)?;
+            for table in &mut loaded {
+                if !self.dropped {
+                    table.key = vec![self.key.into()];
+                }
+            }
+            Ok(loaded)
+        }
+        fn altered_since(&mut self, since: Option<&str>) -> anyhow::Result<Vec<AlteredTable>> {
+            let mut altered = self.db.altered_since(since)?;
+            for table in &mut altered {
+                table.key_columns = usize::from(!self.dropped);
+            }
+            Ok(altered)
+        }
+    }
+
+    impl LogSource for Keyed {
+        fn read(&mut self, from: Lri, buf: &mut Vec<u8>) -> anyhow::Result<Read> {
+            self.db.read(from, buf)
+        }
+        fn read_unfiltered(&mut self, from: Lri, buf: &mut Vec<u8>) -> anyhow::Result<Read> {
+            self.db.read_unfiltered(from, buf)
+        }
+    }
+
+    /// Updates `history` for a read that ended at `next` with a row in it.
+    fn update_keyed(history: &mut History, db: &mut Keyed, next: u64) {
+        let mut insert = vec![0, 0];
+        insert.extend(row(1));
+        let buf = record(0x4E, 1, next - 1, &dms(162, 1, &insert));
+        assert!(history.update(db, &buf, at(next), at(1), &GO).unwrap());
+    }
+
+    #[test]
+    fn a_key_column_has_the_name_it_had_at_each_position() {
+        let (mut db, mut history) = (Keyed::new(), History::new(at(1)));
+        update_keyed(&mut history, &mut db, 5);
+        db.db.rename(10);
+        db.db.end(0x84, 11);
+        db.db.column = "B";
+        db.key = "B";
+        update_keyed(&mut history, &mut db, 15);
+        assert_eq!(history.key(T, at(9)).unwrap(), ["A"]);
+        assert_eq!(history.key(T, at(12)).unwrap(), ["B"]);
+    }
+
+    #[test]
+    fn a_key_that_changes_alone_leaves_the_definition_as_it_was() {
+        let (mut db, mut history) = (Keyed::new(), History::new(at(1)));
+        update_keyed(&mut history, &mut db, 5);
+        db.key = "B";
+        db.db.alter_time += 1;
+        update_keyed(&mut history, &mut db, 15);
+        assert_eq!(history.tables[&T].epochs.len(), 1);
+        assert_eq!(column(&history, 3).unwrap(), "A");
+        assert_eq!(history.key(T, at(12)).unwrap(), ["B"]);
+    }
+
+    #[test]
+    fn a_dropped_key_is_loaded_when_a_row_needs_it_and_not_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let mut db = Keyed::new();
+        let mut history = History::create(&path, "DB", at(1));
+        history.idle_check_interval = Duration::ZERO;
+        update_keyed(&mut history, &mut db, 5);
+        // Db2 does not move ALTER_TIME for this. Loading the table now could wait for
+        // the transaction that does it, and hold up every other table.
+        db.dropped = true;
+        assert!(history.update(&mut db, &[], at(8), at(8), &GO).unwrap());
+        assert_eq!((db.db.loads, history.key(T, at(6)).unwrap().len()), (1, 1));
+        // Later the catalog may no longer list the table, so it is remembered.
+        let mut history = History::resume(&path, "DB", at(8)).unwrap();
+        update_keyed(&mut history, &mut db, 10);
+        assert_eq!((db.db.loads, history.key(T, at(9)).unwrap().len()), (2, 0));
+        update_keyed(&mut history, &mut db, 15);
+        assert_eq!(db.db.loads, 2);
+    }
+
+    #[test]
+    fn a_history_saved_without_keys_loads_them_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let mut db = Keyed::new();
+        update_keyed(&mut History::create(&path, "DB", at(1)), &mut db, 5);
+        let mut stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let epoch = stored["tables"][0]["epochs"][0].as_object_mut().unwrap();
+        assert!(epoch.remove("key").is_some());
+        std::fs::write(&path, stored.to_string()).unwrap();
+
+        let mut history = History::resume(&path, "DB", at(5)).unwrap();
+        assert_eq!(history.key(T, at(6)), None);
+        for next in [10, 15] {
+            update_keyed(&mut history, &mut db, next);
+        }
+        assert_eq!(history.key(T, at(6)).unwrap(), ["A"]);
+        assert_eq!(db.db.loads, 2);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //!
 //! All of the crate's `unsafe` code is here.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::marker::PhantomData;
 use std::path::Path;
 use std::ptr;
@@ -19,7 +19,8 @@ use crate::replay::{
     CATALOG_FILE, LOG_FILE, SavedCatalog, SavedTable, UNFILTERED_FILE, tables_to_save,
 };
 use crate::schema::{
-    AlteredTable, Catalog, Column, ColumnType, Definition, LOAD_BATCH, TableName, TableSchema,
+    AlteredTable, Catalog, Column, ColumnType, Definition, LOAD_BATCH, Loaded, TableName,
+    TableSchema,
 };
 
 /// API level whose structure layouts we use. Works against Db2 11.5.8 and later.
@@ -277,7 +278,8 @@ impl Client {
              C.COLNAME, COALESCE(D.SOURCENAME, C.TYPENAME), \
              COALESCE(D.LENGTH, C.LENGTH), COALESCE(D.SCALE, C.SCALE), C.NULLS, \
              COALESCE(D.CODEPAGE, C.CODEPAGE), \
-             CASE C.TYPESTRINGUNITS WHEN 'CODEUNITS32' THEN C.STRINGUNITSLENGTH END \
+             CASE C.TYPESTRINGUNITS WHEN 'CODEUNITS32' THEN C.STRINGUNITSLENGTH END, \
+             C.KEYSEQ \
              FROM N LEFT JOIN LATERAL (SELECT * FROM SYSCAT.COLUMNS C \
              WHERE C.TABSCHEMA = N.TABSCHEMA AND C.TABNAME = N.TABNAME) C ON 1 = 1 \
              LEFT JOIN LATERAL (SELECT * FROM SYSCAT.DATATYPES D \
@@ -500,7 +502,7 @@ impl Client {
         for ids in ids.chunks(LOAD_BATCH) {
             loaded.extend(self.load_all(ids)?);
         }
-        for (id, definition) in loaded {
+        for Loaded { id, definition, .. } in loaded {
             match definition {
                 Definition::Table(definition) => tables.push(SavedTable { id, definition }),
                 Definition::Unreadable { name, reason } => {
@@ -595,10 +597,10 @@ impl Catalog for Client {
         Ok(loaded
             .into_iter()
             .next()
-            .map_or(Definition::Gone, |(_, definition)| definition))
+            .map_or(Definition::Gone, |loaded| loaded.definition))
     }
 
-    fn load_all(&mut self, ids: &[TableId]) -> anyhow::Result<Vec<(TableId, Definition)>> {
+    fn load_all(&mut self, ids: &[TableId]) -> anyhow::Result<Vec<Loaded>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -627,25 +629,37 @@ impl Catalog for Client {
         let mut found = definitions(rows)?;
         Ok(ids
             .iter()
-            .map(|&id| (id, found.remove(&id).unwrap_or(Definition::Gone)))
+            .map(|&id| {
+                let (definition, key) = found.remove(&id).unwrap_or((Definition::Gone, Vec::new()));
+                Loaded {
+                    id,
+                    definition,
+                    key,
+                }
+            })
             .collect())
     }
 
     fn altered_since(&mut self, since: Option<&str>) -> anyhow::Result<Vec<AlteredTable>> {
-        // ALTER_TIME is local time, which can step back an hour.
+        // Both are local time, which can step back an hour. Db2 12.1 leaves ALTER_TIME as
+        // it was on DROP PRIMARY KEY. CREATE INDEX moves INVALIDATE_TIME too, so that
+        // alone is no reason to load a table, which would wait for the index.
         let recent = match since {
-            Some(time) => format!("AND T.ALTER_TIME > TIMESTAMP('{time}') - 1 DAY"),
+            Some(time) => format!(
+                "AND (T.ALTER_TIME > TIMESTAMP('{time}') - 1 DAY \
+                 OR T.INVALIDATE_TIME > TIMESTAMP('{time}') - 1 DAY)"
+            ),
             None => String::new(),
         };
         // Table space 0 holds the catalog. A partitioned table has no object of its
         // own, only its partitions do. UR, because a reader would otherwise wait for
         // every transaction that has changed any table.
         let rows = self.query(&format!(
-            "SELECT T.TBSPACEID, T.TABLEID, T.TABSCHEMA, T.TABNAME, T.ALTER_TIME \
+            "SELECT T.TBSPACEID, T.TABLEID, T.TABSCHEMA, T.TABNAME, T.ALTER_TIME, T.KEYCOLUMNS \
              FROM SYSCAT.TABLES T \
              WHERE T.TYPE IN ('T', 'S', 'H', 'U') AND T.TBSPACEID > 0 {recent} \
              UNION \
-             SELECT P.TBSPACEID, P.PARTITIONOBJECTID, T.TABSCHEMA, T.TABNAME, T.ALTER_TIME \
+             SELECT P.TBSPACEID, P.PARTITIONOBJECTID, T.TABSCHEMA, T.TABNAME, T.ALTER_TIME, T.KEYCOLUMNS \
              FROM SYSCAT.DATAPARTITIONS P JOIN SYSCAT.TABLES T \
              ON T.TABSCHEMA = P.TABSCHEMA AND T.TABNAME = P.TABNAME \
              WHERE T.TYPE IN ('T', 'S', 'H', 'U') AND P.TBSPACEID > 0 {recent} \
@@ -659,6 +673,7 @@ impl Catalog for Client {
                 Some(schema),
                 Some(name),
                 Some(time),
+                Some(key_columns),
             ] = &row[..]
             else {
                 bail!("unexpected catalog row {row:?}")
@@ -676,17 +691,28 @@ impl Catalog for Client {
                     name: name.clone(),
                 },
                 alter_time: time.trim().to_string(),
+                key_columns: number(name, "KEYCOLUMNS", key_columns)?,
             });
         }
         Ok(tables)
     }
 }
 
-/// Puts together the rows of `load_all`, one for each column of each table.
-fn definitions(rows: Vec<Vec<Option<String>>>) -> anyhow::Result<HashMap<TableId, Definition>> {
-    let mut tables: HashMap<TableId, (TableName, anyhow::Result<Vec<Column>>)> = HashMap::new();
+/// Puts together the rows of `load_all`, one for each column of each table, into each
+/// table's definition and the columns of its primary key.
+fn definitions(
+    rows: Vec<Vec<Option<String>>>,
+) -> anyhow::Result<HashMap<TableId, (Definition, Vec<String>)>> {
+    struct Partial {
+        name: TableName,
+        columns: anyhow::Result<Vec<Column>>,
+        /// Column names by their place in the key, from 1.
+        key: BTreeMap<u16, String>,
+    }
+    let mut tables: HashMap<TableId, Partial> = HashMap::new();
     for mut row in rows {
-        anyhow::ensure!(row.len() == 11, "unexpected catalog row {row:?}");
+        anyhow::ensure!(row.len() == 12, "unexpected catalog row {row:?}");
+        let key_place = row.pop().flatten();
         let attributes = row.split_off(4);
         let [Some(tablespace), Some(object), Some(schema), Some(name)] = &row[..] else {
             bail!("unexpected catalog row {row:?}")
@@ -699,20 +725,26 @@ fn definitions(rows: Vec<Vec<Option<String>>>) -> anyhow::Result<HashMap<TableId
             schema: schema.trim_end().to_string(),
             name: name.clone(),
         };
-        let (known, columns) = tables
-            .entry(id)
-            .or_insert_with(|| (name.clone(), Ok(Vec::new())));
+        let table = tables.entry(id).or_insert_with(|| Partial {
+            name: name.clone(),
+            columns: Ok(Vec::new()),
+            key: BTreeMap::new(),
+        });
         // A partition being detached can be listed under two names. The first is taken.
-        if *known != name {
+        if table.name != name {
             continue;
+        }
+        if let (Some(place), Some(column)) = (key_place, &attributes[0]) {
+            let place = number(column, "KEYSEQ", &place)?;
+            table.key.insert(place, column.clone());
         }
         // Without a column name, the table has no columns.
         if attributes[0].is_some()
-            && let Ok(so_far) = columns
+            && let Ok(so_far) = &mut table.columns
         {
             match column(attributes) {
                 Ok(column) => so_far.push(column),
-                Err(e) => *columns = Err(e),
+                Err(e) => table.columns = Err(e),
             }
         }
     }
@@ -720,7 +752,7 @@ fn definitions(rows: Vec<Vec<Option<String>>>) -> anyhow::Result<HashMap<TableId
     // read must not stop us here.
     Ok(tables
         .into_iter()
-        .map(|(id, (name, columns))| {
+        .map(|(id, Partial { name, columns, key })| {
             let definition = match columns {
                 Ok(columns) => Definition::Table(TableSchema { name, columns }),
                 Err(e) => Definition::Unreadable {
@@ -728,7 +760,7 @@ fn definitions(rows: Vec<Vec<Option<String>>>) -> anyhow::Result<HashMap<TableId
                     reason: format!("{e:#}"),
                 },
             };
-            (id, definition)
+            (id, (definition, key.into_values().collect()))
         })
         .collect())
 }
