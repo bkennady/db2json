@@ -13,7 +13,7 @@ use db2_sys as ffi;
 
 use crate::decode::{CatalogTable, DataCapture};
 use crate::lri::Lri;
-use crate::parser::TableId;
+use crate::parser::{self, TableId, unfiltered};
 use crate::pipeline::{LogSource, Read};
 use crate::replay::{
     CATALOG_FILE, LOG_FILE, SavedCatalog, SavedTable, UNFILTERED_FILE, tables_to_save,
@@ -24,6 +24,18 @@ use crate::schema::{
 
 /// API level whose structure layouts we use. Works against Db2 11.5.8 and later.
 const API_VERSION: u32 = ffi::db2Version11580;
+
+// bindgen checks the bindings against the headers, but not that the headers still
+// describe what API_VERSION means, nor what the parser takes for granted. If one of
+// these fails after a change of headers, a struct has grown: check which API version
+// the new fields belong to before changing the number.
+const _: () = {
+    assert!(size_of::<ffi::db2LRI>() == 24);
+    assert!(size_of::<ffi::db2ReadLogInfoStruct>() == 152);
+    assert!(size_of::<ffi::db2ReadLogStruct>() == 64);
+    assert!(size_of::<ffi::db2ReadLogFilterData>() == parser::FILTER_DATA_LEN);
+    assert!(size_of::<ffi::db2ReadLogFilterDataOff>() == unfiltered::PREFIX_LEN);
+};
 
 /// Positions reported by the log manager.
 #[derive(Debug, Clone, Copy)]
@@ -156,6 +168,18 @@ impl Client {
         &self.database
     }
 
+    /// The server's version and fix pack, such as `DB2 v12.1.6.0`.
+    pub fn server_version(&mut self) -> anyhow::Result<String> {
+        let rows = self
+            .query("SELECT SERVICE_LEVEL FROM SYSIBMADM.ENV_INST_INFO")
+            .context("asking for the server's version")?;
+        let level = rows.into_iter().flatten().next().flatten();
+        Ok(level
+            .context("Db2 did not report its version")?
+            .trim()
+            .to_string())
+    }
+
     /// Whether the database runs on pureScale: only a pureScale instance has a
     /// cluster caching facility. A failed query is an error, not a "no".
     pub fn is_purescale(&mut self) -> anyhow::Result<bool> {
@@ -202,7 +226,30 @@ impl Client {
         .collect()
     }
 
-    /// Runs a query and returns every value as text, with `None` for NULL.
+    /// Runs a query that finds its rows through indexes, so that it does not wait for
+    /// locks on rows it does not want.
+    ///
+    /// Db2 chooses the plan, and with statistics on its catalog it may scan a whole
+    /// catalog table, stopping at the first row an open DDL transaction has locked.
+    /// At optimization level 0 it only considers nested loop joins and index scans.
+    fn query_by_index(&mut self, sql: &str) -> anyhow::Result<Vec<Vec<Option<String>>>> {
+        let level = self
+            .query("VALUES CURRENT QUERY OPTIMIZATION")?
+            .into_iter()
+            .flatten()
+            .next()
+            .flatten()
+            .context("Db2 did not report its optimization level")?;
+        self.query("SET CURRENT QUERY OPTIMIZATION = 0")?;
+        let rows = self.query(sql);
+        self.query(&format!(
+            "SET CURRENT QUERY OPTIMIZATION = {}",
+            level.trim()
+        ))?;
+        rows
+    }
+
+    /// Runs a statement and returns every value as text, with `None` for NULL.
     fn query(&mut self, sql: &str) -> anyhow::Result<Vec<Vec<Option<String>>>> {
         let stmt = Handle::new(ffi::SQL_HANDLE_STMT as i16, self.dbc.raw)?;
         let mut text = sql.as_bytes().to_vec();
@@ -214,6 +261,10 @@ impl Client {
         }
         let columns = Self::column_count(&stmt)?;
         let mut rows = Vec::new();
+        if columns == 0 {
+            // Not a query, so there is nothing to fetch.
+            return Ok(rows);
+        }
         loop {
             // SAFETY: the statement has an open cursor.
             let rc = unsafe { ffi::SQLFetch(stmt.raw) };
@@ -509,13 +560,13 @@ impl Catalog for Client {
             return Ok(Vec::new());
         }
         // One query for all of them: Db2 takes far longer to prepare a query than to
-        // look up a table. It finds each table through an index, so it does not wait
-        // for changes to tables that are not in `ids`.
+        // look up a table. It must not wait for changes to tables that are not in
+        // `ids`: one transaction left open would hold up every table.
         let wanted: Vec<_> = ids
             .iter()
             .map(|id| format!("({}, {})", id.tablespace, id.object))
             .collect();
-        let rows = self.query(&format!(
+        let rows = self.query_by_index(&format!(
             "WITH W (S, O) AS (VALUES {}), \
              N (S, O, TABSCHEMA, TABNAME) AS ( \
              SELECT W.S, W.O, T.TABSCHEMA, T.TABNAME FROM W JOIN SYSCAT.TABLES T \

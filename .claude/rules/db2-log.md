@@ -55,7 +55,7 @@ Label-based access control is not applied to log reads, so the output can contai
 
 - Database `TESTDB`, user `db2inst1`, bound to `127.0.0.1` only.
 - `docker/db2-init/01_enable_cdc.sh` creates `ORDERS` with capture on, then marks the container ready through `/tmp/cdc_ready`. It must stay safe to run more than once.
-- Seen on 2026-12-15: Db2 12.1.6, matching the newest version constant in the headers (`db2Version12160`). The compose file uses the `latest` tag, so check with `db2level` if behavior changes.
+- Seen on 2026-12-15: Db2 12.1.6, matching the newest version constant in the headers (`db2Version12160`). The image is pinned by digest; `docker/db2-versions.txt` lists the versions tested.
 - `LOG_DDL_STMTS` is `NO`, so don't expect DDL statement text in the log.
 - IBM's C samples are in the container under `~db2inst1/sqllib/samples/c/`. `dblogconn.sqc` reads the log over a connection.
 

@@ -7,3 +7,4 @@ checkpoint.json
 db2json.toml
 .env
 .claude/settings.local.json
+__pycache__

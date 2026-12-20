@@ -1,0 +1,4 @@
+-- Runs before the capture starts. Statements end with @ and autocommit is on.
+CREATE TABLE D_COMP (ID INT NOT NULL, A VARCHAR(100)) COMPRESS YES DATA CAPTURE CHANGES@
+INSERT INTO D_COMP WITH G (N) AS (VALUES 1 UNION ALL SELECT N + 1 FROM G WHERE N < 5000) SELECT N, 'repeated text value for compression ' || N FROM G@
+CALL SYSPROC.ADMIN_CMD('REORG TABLE D_COMP RESETDICTIONARY')@

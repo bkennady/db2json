@@ -1,0 +1,3 @@
+[1, 0, "DB2INST1.L_TEXT", "INSERT", null, {"ID": 1, "CH": "äé   ", "VC": "ÿ£©½", "CL": "clob ñ", "FB": "e4ff"}, []]
+[2, 0, "DB2INST1.L_TEXT", "INSERT", null, {"ID": 2, "CH": null, "VC": null, "CL": null, "FB": null}, []]
+[3, 0, "DB2INST1.L_TEXT", "UPDATE", {"ID": 1, "CH": "äé   ", "VC": "ÿ£©½", "CL": "clob ñ", "FB": "e4ff"}, {"ID": 1, "CH": "äé   ", "VC": "Ü", "CL": "clob ñ", "FB": "e4ff"}, []]

@@ -1,7 +1,5 @@
 -- Produces log.bin: changes to tables that are dropped before they are read.
--- Before the capture starts, run this (it is not captured):
---   CREATE TABLE D_COMP (ID INT NOT NULL, A VARCHAR(100)) COMPRESS YES DATA CAPTURE CHANGES
---   then insert 5000 similar rows and REORG TABLE D_COMP RESETDICTIONARY.
+-- setup.sql runs before the capture starts.
 -- Statements end with @ and autocommit is on.
 CREATE TABLE D_PLAIN (ID INT NOT NULL) DATA CAPTURE CHANGES@
 CREATE TABLE D_KEPT (ID INT NOT NULL) DATA CAPTURE CHANGES@

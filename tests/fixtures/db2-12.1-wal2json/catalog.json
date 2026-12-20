@@ -1,0 +1,443 @@
+{
+  "database": "TESTDB",
+  "tables": [
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 4
+      },
+      "schema": "DB2INST1",
+      "name": "MATRIX_MARK",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "big_int",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 4
+      },
+      "schema": "w2j \"schema",
+      "name": "t \" with 'quotes'",
+      "columns": [
+        {
+          "name": "id",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "col spaces",
+          "type": "integer",
+          "nullable": true
+        },
+        {
+          "name": "col\"quotes",
+          "type": "integer",
+          "nullable": true
+        },
+        {
+          "name": "back\\slash",
+          "type": "integer",
+          "nullable": true
+        },
+        {
+          "name": "dot.ted",
+          "type": "integer",
+          "nullable": true
+        },
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": true
+        },
+        {
+          "name": "naïve😀",
+          "type": "integer",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 5
+      },
+      "schema": "DB2INST1",
+      "name": "W_TEXT",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "V",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 6
+      },
+      "schema": "DB2INST1",
+      "name": "W_DEFAULT",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "V",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "N",
+          "type": "integer",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 7
+      },
+      "schema": "DB2INST1",
+      "name": "W_FLOAT",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "R",
+          "type": "real",
+          "nullable": true
+        },
+        {
+          "name": "D",
+          "type": "double",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 8
+      },
+      "schema": "DB2INST1",
+      "name": "W_KEYS",
+      "columns": [
+        {
+          "name": "A",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "B",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "V",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 9
+      },
+      "schema": "DB2INST1",
+      "name": "W_NOKEY",
+      "columns": [
+        {
+          "name": "V",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "N",
+          "type": "integer",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 10
+      },
+      "schema": "DB2INST1",
+      "name": "W_LOB",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "C",
+          "type": {
+            "clob": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "N",
+          "type": "integer",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 11
+      },
+      "schema": "DB2INST1",
+      "name": "W_LONGVAR",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "LV",
+          "type": "long_field",
+          "nullable": true
+        },
+        {
+          "name": "N",
+          "type": "integer",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 12
+      },
+      "schema": "DB2INST1",
+      "name": "W_BYTES",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "B",
+          "type": "var_binary",
+          "nullable": true
+        },
+        {
+          "name": "N",
+          "type": "integer",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 13
+      },
+      "schema": "DB2INST1",
+      "name": "W_TYPES",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "A",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "B",
+          "type": "integer",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 14
+      },
+      "schema": "DB2INST1",
+      "name": "W_TRUNC",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 15
+      },
+      "schema": "DB2INST1",
+      "name": "W_TRUNC_PART",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 16
+      },
+      "schema": "DB2INST1",
+      "name": "W_TRUNC_PART",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 17
+      },
+      "schema": "DB2INST1",
+      "name": "W_TRUNC_PART",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 18
+      },
+      "schema": "DB2INST1",
+      "name": "W_TRUNC_RB",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 19
+      },
+      "schema": "DB2INST1",
+      "name": "W_RENAME",
+      "columns": [
+        {
+          "name": "B",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "G",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "V",
+          "type": "integer",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 20
+      },
+      "schema": "DB2INST1",
+      "name": "W_SP",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "V",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 4,
+        "object": 21
+      },
+      "schema": "DB2INST1",
+      "name": "W_OTHER",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        }
+      ]
+    }
+  ]
+}

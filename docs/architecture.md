@@ -41,10 +41,17 @@ resumes at the first, and commits up to the second are ignored.
 own transaction, which the catalog shows only after commit. Db2 locks a table during DDL,
 so decoding in commit order still applies definitions in the right order per table. The schema history
 relies on the same lock: nobody else's rows lie between a DDL record and its commit.
+Loading a definition must not wait for that lock on *another* table, or one transaction left open would hold up
+everything. Db2 locks catalog rows, and a query waits for those it passes over as well as those it wants. So
+`Client::query_by_index` sets optimization level 0, where Db2 does not scan. The default level
+scanned once the catalog had statistics.
 
 **Compensation records cancel changes one at a time.** `ROLLBACK TO SAVEPOINT` does not
 abort the transaction. It logs a compensation record for each change undone. Dropping
 transactions only on abort would emit changes that were rolled back.
+
+**A `TRUNCATE` outlives its transaction.** Db2 does not undo one, so a transaction that truncated a
+table and rolled back still delivers the truncate, and nothing else, at its abort record.
 
 **Unknown means stop.** A row that does not match its table's definition is never decoded
 on a best guess. The process exits with the checkpoint still before that transaction,

@@ -164,8 +164,18 @@ fn checkpoint() -> Value {
     serde_json::from_str(&text).unwrap()
 }
 
+/// Waits until the service has saved a position to start from. Without one it starts
+/// at the end of the log as of when it connects, and the container counts as up
+/// before that: on a new stack, a row written at once would come before the start.
+fn wait_for_start_position() {
+    let saved = "for i in $(seq 300); do \
+                 test -f /var/lib/db2json/checkpoint.json && exit 0; sleep 0.2; done; exit 1";
+    compose(&["exec", "-T", "db2json", "sh", "-c", saved], "");
+}
+
 /// Held by tests that write to TESTDB tables the service emits, so that their
-/// events cannot reach the sink while `sql_to_json` counts what arrives.
+/// events cannot reach the sink while `sql_to_json` counts what arrives, and while
+/// NOARCH is created.
 static TESTDB_WRITES: Mutex<()> = Mutex::new(());
 
 #[tokio::test(flavor = "multi_thread")]
@@ -191,6 +201,7 @@ async fn sql_to_json() {
         "",
         stuck.as_deref().unwrap_or_default(),
     );
+    wait_for_start_position();
     let sink = Sink::new();
 
     // Wait for the pipeline to catch up with whatever ran before. The marker is
@@ -486,6 +497,9 @@ fn noarch() -> String {
     static READY: OnceLock<()> = OnceLock::new();
     READY.get_or_init(|| {
         stack();
+        // While Db2 creates a database, db2json needs a minute instead of a second to
+        // start reading another, and tests that wait for its events time out.
+        let _writes = TESTDB_WRITES.lock().unwrap_or_else(|e| e.into_inner());
         db2_shell(
             "db2 list database directory | grep -q 'Database name *= NOARCH$' \
              || db2 create database NOARCH",
@@ -784,6 +798,7 @@ async fn a_reader_that_keeps_up_follows_recreated_tables_and_moved_partitions() 
     // Taken before starting the service, which `sql_to_json` also starts.
     let _writes = TESTDB_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     compose(&["up", "--detach", "--wait", "db2json"], "");
+    wait_for_start_position();
     let sink = Sink::new();
     let cleanup = "DROP TABLE IF EXISTS E2E_RC; DROP TABLE IF EXISTS E2E_RC_PART; \
                    DROP TABLE IF EXISTS E2E_RC_NEW; DROP TABLE IF EXISTS E2E_RC_OLD; COMMIT;";
@@ -869,6 +884,7 @@ async fn rows_keep_the_definition_they_were_written_with() {
     let _writes = TESTDB_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let up = ["up", "--detach", "--wait", "db2json"];
     compose(&up, "");
+    wait_for_start_position();
     let sink = Sink::new();
     let cleanup = "DROP TABLE IF EXISTS E2E_HIST; DROP TABLE IF EXISTS E2E_HIST_OPEN; \
          DROP TABLE IF EXISTS E2E_HIST_NEW1; DROP TABLE IF EXISTS E2E_HIST_NEW2; COMMIT;";
@@ -904,14 +920,20 @@ async fn rows_keep_the_definition_they_were_written_with() {
     // is paused and cannot load them yet.
     sink.clear().await;
     compose(&["pause", "db2json"], "");
+    // With statistics, which Db2 also collects by itself, it would rather scan the
+    // catalog than look up two tables, and would stop at the renamed column.
     sql(
-        "CREATE TABLE E2E_HIST_NEW1 (ID INT NOT NULL) DATA CAPTURE CHANGES;
+        "RUNSTATS ON TABLE SYSIBM.SYSTABLES WITH DISTRIBUTION AND DETAILED INDEXES ALL;
+         RUNSTATS ON TABLE SYSIBM.SYSCOLUMNS WITH DISTRIBUTION AND DETAILED INDEXES ALL;
+         COMMIT;
+         CREATE TABLE E2E_HIST_NEW1 (ID INT NOT NULL) DATA CAPTURE CHANGES;
          CREATE TABLE E2E_HIST_NEW2 (ID INT NOT NULL, V VARCHAR(5)) DATA CAPTURE CHANGES;
          COMMIT;
          INSERT INTO E2E_HIST_NEW1 VALUES (1);
          INSERT INTO E2E_HIST_NEW2 VALUES (2, 'x');
          COMMIT;",
     );
+    let renamed = Instant::now();
     let open = tokio::task::spawn_blocking(|| {
         sql("ALTER TABLE E2E_HIST_OPEN RENAME COLUMN A TO B;
              ! sleep 40;
@@ -919,7 +941,9 @@ async fn rows_keep_the_definition_they_were_written_with() {
     });
     tokio::time::sleep(Duration::from_secs(5)).await;
     compose(&["unpause", "db2json"], "");
+    let resumed = renamed.elapsed();
     sql("INSERT INTO E2E_HIST VALUES (3, 3); COMMIT;");
+    let written = renamed.elapsed();
     let tables = ["E2E_HIST", "E2E_HIST_NEW1", "E2E_HIST_NEW2"];
     assert_eq!(
         sink.expect_from(&tables, 3).await,
@@ -929,7 +953,13 @@ async fn rows_keep_the_definition_they_were_written_with() {
             inserted(json!({"ID": 3, "B": 3})),
         ]
     );
-    assert!(!open.is_finished(), "the rename was committed too early");
+    // Says who waited: the insert, for Db2, or db2json.
+    assert!(
+        !open.is_finished(),
+        "the rename was committed before the changes arrived: db2json resumed after \
+         {resumed:?}, the last change was written after {written:?} and had arrived after {:?}",
+        renamed.elapsed()
+    );
     open.await.unwrap();
 
     // Behind the log, each row gets the names of its own time.

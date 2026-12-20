@@ -265,14 +265,14 @@ dependencies = [
 
 [[package]]
 name = "db2-sys"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "bindgen",
 ]
 
 [[package]]
 name = "db2json"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",

@@ -31,7 +31,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .allowlist_function(
             "SQL(AllocHandle|FreeHandle|SetEnvAttr|DriverConnect|Disconnect|EndTran|ExecDirect|NumResultCols|Fetch|GetData|GetDiagRec)",
         )
-        .allowlist_type("db2ReadLog(Struct|InfoStruct|FilterData)")
+        .allowlist_type("db2ReadLog(Struct|InfoStruct|FilterData|FilterDataOff)")
         .allowlist_type("db2LRI")
         .allowlist_type("sqlca")
         .allowlist_var("DB2READLOG_.*")

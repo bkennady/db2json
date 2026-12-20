@@ -48,6 +48,17 @@ impl Pattern {
             .trim()
             .split_once('.')
             .with_context(|| format!("table {text:?} is not SCHEMA.TABLE"))?;
+        // Accepted, these would match nothing, and an exclusion that matches nothing
+        // emits the table it was meant to hold back.
+        anyhow::ensure!(
+            !schema.is_empty() && !table.is_empty(),
+            "table {text:?} is not SCHEMA.TABLE"
+        );
+        anyhow::ensure!(
+            schema != "*",
+            "table {text:?} has a wildcard for its schema, which is not supported; list \
+             SCHEMA.TABLE for each schema"
+        );
         Ok(Self {
             schema: schema.to_string(),
             table: table.to_string(),
@@ -483,6 +494,28 @@ mod tests {
         assert!(filter.accepts(&table("B", "ORDERS")));
         assert!(!filter.accepts(&table("B", "X")));
         assert!(TableFilter::parse(&["ORDERS"]).is_err());
+    }
+
+    #[test]
+    fn a_pattern_takes_everything_after_the_first_dot_literally() {
+        let name = |schema: &str, name: &str| TableName {
+            schema: schema.into(),
+            name: name.into(),
+        };
+        let accepts = |pattern: &str, table: TableName| {
+            TableFilter::parse(&[pattern]).unwrap().accepts(&table)
+        };
+        assert!(accepts("S.T", name("S", "T")));
+        assert!(accepts("s.a.b", name("s", "a.b")));
+        assert!(accepts("s.a,b", name("s", "a,b")));
+        assert!(accepts("s. lead", name("s", " lead")));
+        assert!(accepts("s.50%_[x]", name("s", "50%_[x]")));
+        // Only a lone asterisk is a wildcard.
+        assert!(accepts("s.a*", name("s", "a*")));
+        assert!(!accepts("s.a*", name("s", "ab")));
+        assert!(!accepts("S.T", name("s", "T")));
+        assert!(!accepts("S.T", name("S", "TT")));
+        assert!(!accepts("S.*", name("SS", "T")));
     }
 
     #[test]

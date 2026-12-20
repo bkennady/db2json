@@ -538,6 +538,57 @@ fn db2_11_5_writes_what_12_1_writes() {
     assert_eq!(old.len(), new.len());
 }
 
+#[test]
+fn db2_11_5_shows_the_row_layout_version_that_12_1_hides() {
+    // K_RETYPE's type change ends with a record of function 171 in 11.5's filtered
+    // log. Not knowing it, we stopped there as at a record that might change rows.
+    let (mut old, new) = (content("db2-11.5-keys"), content("db2-12.1-keys"));
+    // Written by scripts/matrix.py, which made this capture.
+    old.retain(|event| event[0] != "MATRIX_MARK");
+    assert!(!old.is_empty());
+    assert_eq!(old, new);
+}
+
+#[test]
+fn a_row_layout_version_never_stands_alone() {
+    // Function 171 is ignored because the 113 or 169 before it, for the same table in
+    // the same transaction, marks the table altered. One on its own would be a change
+    // we miss.
+    const TID: std::ops::Range<usize> = 32..38;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let mut seen = 0;
+    for dir in std::fs::read_dir(&root).unwrap() {
+        for (file, prefix) in [("log.bin", 56), ("unfiltered.bin", 48)] {
+            let path = dir.as_ref().unwrap().path().join(file);
+            let Ok(log) = std::fs::read(&path) else {
+                continue;
+            };
+            let (mut at, mut altered) = (0, std::collections::HashSet::new());
+            while at < log.len() {
+                let start = at + prefix;
+                let len = u32::from_le_bytes(log[start..start + 4].try_into().unwrap());
+                let record = &log[start..start + len as usize];
+                at = start + record.len();
+                // Normal records of the data manager: the table follows the function.
+                let (0x4E, Some([1, function, table @ ..])) = (record[4], record.get(40..46))
+                else {
+                    continue;
+                };
+                let key = (record[TID].to_vec(), table.to_vec());
+                match function {
+                    113 | 169 => drop(altered.insert(key)),
+                    171 => {
+                        seen += 1;
+                        assert!(altered.contains(&key), "{}", path.display());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(seen > 1, "{seen}");
+}
+
 // The captures in `fixtures/db2-12.1-gaps` come from changes Db2 does not log.
 
 const GAPS: &str = "db2-12.1-gaps";
@@ -1181,7 +1232,7 @@ fn no_capture_has_a_change_to_a_catalog_table() {
             let table = match record.unwrap().body {
                 db2json::parser::Body::Rows { table, .. }
                 | db2json::parser::Body::Undo { table, .. }
-                | db2json::parser::Body::Truncate(table)
+                | db2json::parser::Body::Truncate { table, .. }
                 | db2json::parser::Body::TableAltered(table, _)
                 | db2json::parser::Body::Gap { table, .. } => table,
                 db2json::parser::Body::Commit { .. }
@@ -1366,6 +1417,8 @@ mod restart {
 
     use super::*;
 
+    const WAL2JSON: &str = "db2-12.1-wal2json";
+
     /// A saved capture served as a live log: the first read returns every record
     /// from its start position on; the next finds the end of the log and asks the
     /// run to stop.
@@ -1431,7 +1484,7 @@ mod restart {
             }
             Ok(Read {
                 next: last,
-                at_end: false,
+                at_end: buf.is_empty(),
             })
         }
 
@@ -1558,5 +1611,62 @@ mod restart {
             serde_json::to_value(&first[3]).unwrap(),
             serde_json::to_value(&second[0]).unwrap()
         );
+    }
+
+    #[test]
+    fn the_checkpoint_passes_transactions_that_emit_nothing() {
+        // Among them DDL only, tables left out, a savepoint that undid everything,
+        // and rollbacks. Held back, log would pile up and be read again every start.
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoint = dir.path().join("checkpoint.json");
+        let (events, result) = run_capture(WAL2JSON, "NOTHING", &checkpoint, 0);
+        result.unwrap();
+        assert!(events.is_empty());
+
+        let log = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures")
+                .join(WAL2JSON)
+                .join("log.bin"),
+        )
+        .unwrap();
+        let last_change = db2json::parser::records(&log)
+            .map(|r| r.unwrap())
+            .filter(|r| matches!(r.body, db2json::parser::Body::Rows { .. }))
+            .map(|r| r.lri)
+            .last()
+            .unwrap();
+        let store = CheckpointStore::new(
+            &checkpoint,
+            CaptureLog::new(WAL2JSON, Default::default())
+                .catalog
+                .database,
+        );
+        let saved = store.load().unwrap().unwrap();
+        assert!(saved.restart > last_change, "{saved:?}");
+        assert!(saved.committed.unwrap() > last_change, "{saved:?}");
+    }
+
+    #[test]
+    fn a_restart_after_a_rolled_back_truncate_sends_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoint = dir.path().join("checkpoint.json");
+        let operations = |events: &[ChangeEvent]| {
+            events
+                .iter()
+                .map(|e| json!(e.metadata.operation))
+                .collect::<Vec<_>>()
+        };
+        // Takes the truncate and refuses the insert after it, before the truncate's
+        // transaction is in the checkpoint.
+        let (events, result) = run_capture(WAL2JSON, "W_TRUNC_RB", &checkpoint, 3);
+        assert!(result.is_err());
+        assert_eq!(operations(&events), ["INSERT", "INSERT", "TRUNCATE"]);
+        let (events, result) = run_capture(WAL2JSON, "W_TRUNC_RB", &checkpoint, usize::MAX);
+        result.unwrap();
+        assert_eq!(operations(&events), ["TRUNCATE", "INSERT"]);
+        let (events, result) = run_capture(WAL2JSON, "W_TRUNC_RB", &checkpoint, usize::MAX);
+        result.unwrap();
+        assert!(events.is_empty());
     }
 }

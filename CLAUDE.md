@@ -12,6 +12,8 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all
 cargo test --test e2e_cdc -- --ignored              # Docker; run after touching client, pipeline or checkpoint
 scripts/check-db2.sh                                # clippy with --features db2
+scripts/matrix.py 12.1.6.0                          # Docker; every workload, live and replayed; one line per case
+scripts/matrix.py 11.5.9.0 12.1.6.0 --e2e           # the same plus e2e_cdc, on other Db2 versions
 docker compose -f docker/docker-compose.yml build db2json   # full build with --features db2
 ```
 
@@ -31,6 +33,10 @@ Data loss and wrong data are the worst outcomes, worse than stopping.
 - A new record type or column type needs a case in `tests/fixtures/db2-12.1/workload.sql`, a
   new capture, and an assertion in `tests/replay.rs`. Hand-built bytes are for what Db2
   cannot be made to produce.
+  Put what must exist before the capture in `setup.sql`, and `!catch_up@` where the result
+  depends on db2json having read what came before. `scripts/matrix.py --bless` then writes
+  `live.jsonl` from db2json's own output: check each line against the SQL before keeping it.
+- A change to the JSON shape, the checkpoint or the schema history goes in `CHANGELOG.md`.
 - The JSON shape in `event.rs` is a public contract. Adding a field is fine. Renaming,
   removing or changing the type of one is a breaking change.
 - Standard output is for events only. Log with `tracing`, which writes to standard error.

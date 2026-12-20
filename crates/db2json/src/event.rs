@@ -34,7 +34,9 @@ pub struct Metadata {
     pub commit_ts: String,
     /// Position of the transaction's commit record: the same on every event of
     /// the transaction. Events arrive in its order. `lri` is the change's own
-    /// position, which is earlier. db2json always sets it; `None` only for an
+    /// position, which is earlier. For a `TRUNCATE` whose transaction rolled back,
+    /// which Db2 does not undo, it is the rollback's position, and `commit_ts` is
+    /// when the table was truncated. db2json always sets it; `None` only for an
     /// event read back that an older db2json wrote, without the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_lri: Option<Lri>,
