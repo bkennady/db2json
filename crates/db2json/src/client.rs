@@ -87,7 +87,11 @@ impl Handle {
                  names a client instance (see README)"
             );
         }
-        anyhow!("{}", c_text(&message).trim())
+        let message = c_text(&message).trim().to_string();
+        if &state[..5] == b"40001" {
+            return LockTimeout(message).into();
+        }
+        anyhow!(message)
     }
 }
 
@@ -97,6 +101,11 @@ impl Drop for Handle {
         unsafe { ffi::SQLFreeHandle(self.kind, self.raw) };
     }
 }
+
+/// Db2 gave up waiting for a lock, or chose this connection to end a deadlock.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct LockTimeout(String);
 
 fn succeeded(rc: i16) -> bool {
     i32::from(rc) == ffi::SQL_SUCCESS as i32 || i32::from(rc) == ffi::SQL_SUCCESS_WITH_INFO as i32
@@ -226,27 +235,61 @@ impl Client {
         .collect()
     }
 
-    /// Runs a query that finds its rows through indexes, so that it does not wait for
-    /// locks on rows it does not want.
-    ///
-    /// Db2 chooses the plan, and with statistics on its catalog it may scan a whole
-    /// catalog table, stopping at the first row an open DDL transaction has locked.
-    /// At optimization level 0 it only considers nested loop joins and index scans.
-    fn query_by_index(&mut self, sql: &str) -> anyhow::Result<Vec<Vec<Option<String>>>> {
-        let level = self
-            .query("VALUES CURRENT QUERY OPTIMIZATION")?
+    /// Runs a query with a special register set to `value`, then sets it back.
+    fn query_with(
+        &mut self,
+        register: &str,
+        value: &str,
+        query: impl FnOnce(&mut Self) -> anyhow::Result<Vec<Vec<Option<String>>>>,
+    ) -> anyhow::Result<Vec<Vec<Option<String>>>> {
+        let before = self
+            .query(&format!("VALUES CURRENT {register}"))?
             .into_iter()
             .flatten()
             .next()
-            .flatten()
-            .context("Db2 did not report its optimization level")?;
-        self.query("SET CURRENT QUERY OPTIMIZATION = 0")?;
-        let rows = self.query(sql);
-        self.query(&format!(
-            "SET CURRENT QUERY OPTIMIZATION = {}",
-            level.trim()
-        ))?;
+            .with_context(|| format!("Db2 did not report CURRENT {register}"))?;
+        self.query(&format!("SET CURRENT {register} = {value}"))?;
+        let rows = query(self);
+        // Without a value, the lock timeout is the database's own.
+        let before = before.as_deref().map_or("NULL", str::trim);
+        self.query(&format!("SET CURRENT {register} = {before}"))?;
         rows
+    }
+
+    /// The catalog's rows for `definitions`.
+    fn definition_rows(&mut self, ids: &[TableId]) -> anyhow::Result<Vec<Vec<Option<String>>>> {
+        let wanted: Vec<_> = ids
+            .iter()
+            .map(|id| format!("({}, {})", id.tablespace, id.object))
+            .collect();
+        // LATERAL, because these views are unions, and Db2 12.1.1 would build all of one
+        // before an ordinary join. A distinct type's attributes are with the type, not
+        // the column.
+        let sql = format!(
+            "WITH W (S, O) AS (VALUES {}), \
+             N (S, O, TABSCHEMA, TABNAME) AS ( \
+             SELECT W.S, W.O, T.TABSCHEMA, T.TABNAME FROM W JOIN SYSCAT.TABLES T \
+             ON T.TBSPACEID = W.S AND T.TABLEID = W.O AND T.TYPE IN ('T', 'S', 'H', 'U') \
+             UNION \
+             SELECT W.S, W.O, P.TABSCHEMA, P.TABNAME FROM W JOIN SYSCAT.DATAPARTITIONS P \
+             ON P.TBSPACEID = W.S AND P.PARTITIONOBJECTID = W.O) \
+             SELECT N.S, N.O, N.TABSCHEMA, N.TABNAME, \
+             C.COLNAME, COALESCE(D.SOURCENAME, C.TYPENAME), \
+             COALESCE(D.LENGTH, C.LENGTH), COALESCE(D.SCALE, C.SCALE), C.NULLS, \
+             COALESCE(D.CODEPAGE, C.CODEPAGE), \
+             CASE C.TYPESTRINGUNITS WHEN 'CODEUNITS32' THEN C.STRINGUNITSLENGTH END \
+             FROM N LEFT JOIN LATERAL (SELECT * FROM SYSCAT.COLUMNS C \
+             WHERE C.TABSCHEMA = N.TABSCHEMA AND C.TABNAME = N.TABNAME) C ON 1 = 1 \
+             LEFT JOIN LATERAL (SELECT * FROM SYSCAT.DATATYPES D \
+             WHERE D.TYPESCHEMA = C.TYPESCHEMA AND D.TYPENAME = C.TYPENAME \
+             AND C.TYPESCHEMA <> 'SYSIBM') D ON 1 = 1 \
+             ORDER BY N.S, N.O, N.TABSCHEMA, N.TABNAME, C.COLNO",
+            wanted.join(", ")
+        );
+        // With statistics on its catalog, Db2 may scan a whole table of it, stopping at the
+        // first row an open DDL transaction has locked. At optimization level 0 it only
+        // considers nested loop joins and index scans.
+        self.query_with("QUERY OPTIMIZATION", "0", |db| db.query(&sql))
     }
 
     /// Runs a statement and returns every value as text, with `None` for NULL.
@@ -561,33 +604,26 @@ impl Catalog for Client {
         }
         // One query for all of them: Db2 takes far longer to prepare a query than to
         // look up a table. It must not wait for changes to tables that are not in
-        // `ids`: one transaction left open would hold up every table.
-        let wanted: Vec<_> = ids
-            .iter()
-            .map(|id| format!("({}, {})", id.tablespace, id.object))
-            .collect();
-        let rows = self.query_by_index(&format!(
-            "WITH W (S, O) AS (VALUES {}), \
-             N (S, O, TABSCHEMA, TABNAME) AS ( \
-             SELECT W.S, W.O, T.TABSCHEMA, T.TABNAME FROM W JOIN SYSCAT.TABLES T \
-             ON T.TBSPACEID = W.S AND T.TABLEID = W.O AND T.TYPE IN ('T', 'S', 'H', 'U') \
-             UNION \
-             SELECT W.S, W.O, P.TABSCHEMA, P.TABNAME FROM W JOIN SYSCAT.DATAPARTITIONS P \
-             ON P.TBSPACEID = W.S AND P.PARTITIONOBJECTID = W.O) \
-             SELECT N.S, N.O, N.TABSCHEMA, N.TABNAME, \
-             C.COLNAME, COALESCE(D.SOURCENAME, C.TYPENAME), \
-             COALESCE(D.LENGTH, C.LENGTH), COALESCE(D.SCALE, C.SCALE), C.NULLS, \
-             COALESCE(D.CODEPAGE, C.CODEPAGE), \
-             CASE C.TYPESTRINGUNITS WHEN 'CODEUNITS32' THEN C.STRINGUNITSLENGTH END \
-             FROM N LEFT JOIN SYSCAT.COLUMNS C \
-             ON C.TABSCHEMA = N.TABSCHEMA AND C.TABNAME = N.TABNAME \
-             LEFT JOIN SYSCAT.DATATYPES D \
-             ON D.TYPESCHEMA = C.TYPESCHEMA AND D.TYPENAME = C.TYPENAME \
-             AND C.TYPESCHEMA <> 'SYSIBM' \
-             ORDER BY N.S, N.O, N.TABSCHEMA, N.TABNAME, C.COLNO",
-            // A distinct type's attributes are with the type, not the column.
-            wanted.join(", ")
-        ))?;
+        // `ids`: one transaction left open would hold up every table. For one table Db2
+        // uses the indexes; for more, 12.1.0 and 12.1.1 read the whole catalog, and stop
+        // at any locked row. So if a lock is in the way, ask for one table at a time, and
+        // wait only for those that are wanted.
+        let rows = if let [id] = ids {
+            self.definition_rows(&[*id])?
+        } else {
+            let together = self.query_with("LOCK TIMEOUT", "1", |db| db.definition_rows(ids));
+            match together {
+                Err(e) if e.downcast_ref::<LockTimeout>().is_some() => {
+                    tracing::debug!(tables = ids.len(), "catalog locked, loading one by one");
+                    let mut rows = Vec::new();
+                    for &id in ids {
+                        rows.extend(self.definition_rows(&[id])?);
+                    }
+                    rows
+                }
+                rows => rows?,
+            }
+        };
         let mut found = definitions(rows)?;
         Ok(ids
             .iter()

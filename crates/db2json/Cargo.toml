@@ -49,5 +49,13 @@ name = "wal2json"
 path = "../../tests/wal2json.rs"
 
 [[test]]
+name = "types"
+path = "../../tests/types.rs"
+
+[[test]]
+name = "savepoint"
+path = "../../tests/savepoint.rs"
+
+[[test]]
 name = "history"
 path = "../../tests/history.rs"

@@ -32,15 +32,19 @@ pub enum GapKind {
     /// A data manager record db2json has never seen, so cannot apply. It may
     /// change rows in ways the events would not show.
     UnknownRecord,
+    /// Db2 undid a change that db2json should have read and did not find, so the
+    /// transaction may hold a row that was rolled back.
+    UnmatchedUndo,
 }
 
 impl GapKind {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Load,
         Self::NotLogged,
         Self::CaptureDisabled,
         Self::Dictionary,
         Self::UnknownRecord,
+        Self::UnmatchedUndo,
     ];
 
     /// The name used in `IGNORE_GAPS`.
@@ -51,6 +55,7 @@ impl GapKind {
             Self::CaptureDisabled => "capture_disabled",
             Self::Dictionary => "dictionary",
             Self::UnknownRecord => "unknown_record",
+            Self::UnmatchedUndo => "unmatched_undo",
         }
     }
 
@@ -72,6 +77,10 @@ impl GapKind {
                 "the log holds a data manager record db2json does not understand, so the \
                  table's changes may be missing or wrong; the warning logged when it was read \
                  names its function code"
+            }
+            Self::UnmatchedUndo => {
+                "part of a transaction was rolled back, and db2json did not find a change that \
+                 was undone, so a row it has may be one that is gone; please report it"
             }
         }
     }
@@ -310,6 +319,7 @@ mod tests {
             (GapKind::NotLogged, "NOT LOGGED INITIALLY"),
             (GapKind::CaptureDisabled, "DATA CAPTURE NONE"),
             (GapKind::UnknownRecord, "does not understand"),
+            (GapKind::UnmatchedUndo, "rolled back"),
         ] {
             let message = gap(kind, "T", AT).to_string();
             assert!(message.contains(cause), "{message}");

@@ -43,12 +43,19 @@ so decoding in commit order still applies definitions in the right order per tab
 relies on the same lock: nobody else's rows lie between a DDL record and its commit.
 Loading a definition must not wait for that lock on *another* table, or one transaction left open would hold up
 everything. Db2 locks catalog rows, and a query waits for those it passes over as well as those it wants. So
-`Client::query_by_index` sets optimization level 0, where Db2 does not scan. The default level
-scanned once the catalog had statistics.
+`Client` runs it at optimization level 0, because the default level scanned once the catalog had statistics.
+For one table Db2 then uses the indexes. For several at once, 12.1.0 and 12.1.1 still scan. So a query for
+several tables gives up after a second behind a lock, and `load_all` asks again for one table at a time.
+`e2e_cdc` checks this with an open rename.
 
 **Compensation records cancel changes one at a time.** `ROLLBACK TO SAVEPOINT` does not
 abort the transaction. It logs a compensation record for each change undone. Dropping
-transactions only on abort would emit changes that were rolled back.
+transactions only on abort would emit changes that were rolled back. Each compensation record
+names the record it undoes (see `log-format.md`), and `TxBuffer` cancels that one and no other.
+If it is not there, one of two things is true. It lies before the first record read, which
+happens only to a transaction already open when db2json first started, and there is nothing to
+cancel. Or db2json missed it, and the transaction may hold a row that is gone: that is an
+`unmatched_undo` gap. A change Db2 could not expand already is a gap, which stays.
 
 **A `TRUNCATE` outlives its transaction.** Db2 does not undo one, so a transaction that truncated a
 table and rolled back still delivers the truncate, and nothing else, at its abort record.

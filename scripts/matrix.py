@@ -4,10 +4,11 @@
     scripts/matrix.py 11.5.9.0            one version
     scripts/matrix.py --all --prune       each version in docker/db2-versions.txt, two at a time
     scripts/matrix.py 12.1.6.0 --case alter --keep
-    scripts/matrix.py 11.5.9.0 --e2e      also run tests/e2e_cdc.rs against it
+    scripts/matrix.py 11.5.9.0 --e2e      then run tests/e2e_cdc.rs on the same Db2
+    scripts/matrix.py 11.5.9.0 --e2e-only only that, on a new Db2
 
-Each version gets its own throwaway container; nothing of the development stack in
-docker/ is touched. For each case, db2json reads the log twice:
+Each version gets its own throwaway container; nothing of the development stack is
+touched. For each case, db2json reads the log twice:
 
   replay  `capture`, then `replay`, must give what replaying the checked-in fixture
           gives, including where it stops and why. tests/replay.rs checks those
@@ -39,7 +40,7 @@ REPLAY = ROOT / "target/debug/db2json"
 READER = "db2json:matrix"
 REPO = "icr.io/db2_community/db2"
 PASSWORD = "Password123!"  # of a container without published ports
-ALL_GAPS = "load,not_logged,capture_disabled,dictionary,unknown_record"
+ALL_GAPS = "load,not_logged,capture_disabled,dictionary,unknown_record,unmatched_undo"
 MARKS = "MATRIX_MARK"
 # Filled in by Db2 from the clock.
 CLOCK_COLUMNS = {"SYS_START", "SYS_END", "TX_START"}
@@ -52,6 +53,8 @@ class Case:
     database: str = "TESTDB"
     live: bool = True
     live_gaps: str = ""
+    # Bytes a transaction may hold in memory during the live run; empty for the default.
+    spill_threshold: str = ""
     # Dropped and created again. 12.1 gives the new table the old one's ID, so replay stops
     # at the old rows; 11.5 gives it another, so replay skips them as a dropped table's.
     # Their own replays are therefore not compared on 11.5. The live runs are.
@@ -65,6 +68,8 @@ CASES = [
     Case("alter", "db2-12.1-alter", recreated=("DB2INST1.A_RECREATE", "DB2INST1.A_SAMESHAPE")),
     Case("history", "db2-12.1-history", recreated=("DB2INST1.H_SAME",)),
     Case("wal2json", "db2-12.1-wal2json"),
+    Case("types", "db2-12.1-types"),
+    Case("savepoint", "db2-12.1-savepoint", spill_threshold="4096"),
     Case("gaps", "db2-12.1-gaps", live_gaps=ALL_GAPS),
     # These two are about reading behind the log, which the capture does.
     Case("dictionary", "db2-12.1-dictionary", live=False),
@@ -139,6 +144,15 @@ class Db2:
         self.image = f"{REPO}@{digest}"
         self.name = f"db2json-matrix-{version}"
 
+    @property
+    def network(self):
+        return self.name
+
+    @property
+    def volume(self):
+        """Options that give another container the same /matrix."""
+        return ("-v", f"{self.name}:/matrix")
+
     def start(self):
         state = run("docker", "inspect", "-f", "{{.State.Running}}", self.name, check=False)
         if state.stdout.strip() == "true":
@@ -158,12 +172,18 @@ class Db2:
             if time.monotonic() > deadline:
                 raise Failed("Db2 was not ready within 15 minutes")
             time.sleep(3)
+        self.add_tools()
+
+    def add_tools(self):
         run("docker", "exec", self.name, "sh", "-c", "mkdir -p /matrix/bin; chmod 777 /matrix")
         self.put("/matrix/bin/catch_up", CATCH_UP)
 
-    def remove(self):
-        readers = run("docker", "ps", "-aq", "--filter", f"network={self.name}").stdout.split()
+    def remove_containers(self):
+        readers = run("docker", "ps", "-aq", "--filter", f"network={self.network}").stdout.split()
         run("docker", "rm", "--force", "--volumes", self.name, *readers, check=False)
+
+    def remove(self):
+        self.remove_containers()
         run("docker", "volume", "rm", self.name, check=False)
         run("docker", "network", "rm", self.name, check=False)
 
@@ -207,10 +227,65 @@ class Db2:
         )
         env = {"DB2_DSN": dsn, "NO_COLOR": "1", **env}
         return run(
-            *("docker", "run", *options, "--network", self.name, "-v", f"{self.name}:/matrix"),
+            *("docker", "run", *options, "--network", self.network, *self.volume),
             *(arg for key, value in env.items() for arg in ("-e", f"{key}={value}")),
             *("--entrypoint", "sh", READER, "-c", script),
         )
+
+
+class ComposeDb2(Db2):
+    """The Db2 of docker/docker-compose.yml, in a project of its own. tests/e2e_cdc.rs can
+    only use that one, so with --e2e the workloads run on it too, and Db2 is set up once."""
+
+    COMPOSE = ("docker", "compose", "-f", ROOT / "docker/docker-compose.yml")
+
+    def __init__(self, version, digest, index):
+        super().__init__(version, digest)
+        self.project = f"db2json-e2e-{version.replace('.', '-')}"
+        self.name = f"{self.project}-db2-1"
+        self.env = {
+            "COMPOSE_PROJECT_NAME": self.project,
+            "DB2_IMAGE": self.image,
+            "DB2_PORT": str(50100 + index),
+            "SINK_PORT": str(9190 + index),
+        }
+
+    @property
+    def network(self):
+        return f"{self.project}_default"
+
+    @property
+    def volume(self):
+        # A volume of its own would have to be in docker-compose.yml: if the container
+        # differed from what that says, the tests would replace it.
+        source = f"type=volume,src={self.project}_db2_data,dst=/matrix"
+        return ("--mount", f"{source},volume-subpath=matrix")
+
+    def compose(self, *args, **options):
+        return run(*self.COMPOSE, *args, env=self.env, **options)
+
+    def start(self):
+        state = run("docker", "inspect", "-f", "{{.State.Running}}", self.name, check=False)
+        if state.stdout.strip() != "true":
+            self.remove()
+        self.compose("up", "--detach", "--wait", "--wait-timeout", "900", "db2")
+        link = "mkdir -p /database/matrix && ln -sfn /database/matrix /matrix"
+        run("docker", "exec", self.name, "sh", "-c", link)
+        self.add_tools()
+
+    def remove(self):
+        self.remove_containers()
+        self.compose("down", "--volumes", check=False)
+
+    def reset(self):
+        """Leaves TESTDB as docker/db2-init made it, whatever the workloads did."""
+        self.shell(CLEAN.format(db="TESTDB"))
+        self.shell(
+            "db2 deactivate database LATIN1 >/dev/null\n"
+            f'db2 connect to TESTDB >/dev/null && db2 "DROP TABLE {MARKS}"; rc=$?\n'
+            "db2 connect reset >/dev/null; exit $rc"
+        )
+        run("docker", "exec", self.name, "/var/custom/01_enable_cdc.sh")
 
 
 def show(path):
@@ -316,6 +391,7 @@ def run_case(db2, case, bless):
             "START_FROM": "current",
             "CHECKPOINT_PATH": "/tmp/checkpoint.json",
             "IGNORE_GAPS": case.live_gaps,
+            **({"SPILL_THRESHOLD_BYTES": case.spill_threshold} if case.spill_threshold else {}),
         },
         "--detach",
     ).stdout.strip()
@@ -381,32 +457,20 @@ def run_case(db2, case, bless):
         raise Failed("\n  ".join(failures))
 
 
-def e2e(db2, index):
-    """tests/e2e_cdc.rs against this version, in a compose project of its own."""
-    env = {
-        "COMPOSE_PROJECT_NAME": f"db2json-e2e-{db2.version.replace('.', '-')}",
-        "DB2_IMAGE": db2.image,
-        "DB2_PORT": str(50100 + index),
-        "SINK_PORT": str(9190 + index),
-    }
+def e2e(db2):
+    """tests/e2e_cdc.rs against this version."""
     log = OUT / db2.version / "e2e.log"
     log.parent.mkdir(parents=True, exist_ok=True)
-    compose = ("docker", "compose", "-f", ROOT / "docker/docker-compose.yml")
+    db2.reset()
     command = ("cargo", "test", "--locked", "--test", "e2e_cdc", "--", "--ignored")
-    try:
-        # The tests run side by side, and each starts the stack if it is not there. On a
-        # machine that never had it, they would race to create the same containers.
-        run(*compose, "up", "--detach", "--build", "--wait", "--wait-timeout", "900", "db2", env=env)
-        done = run(*command, env=env, check=False)
-        log.write_text(done.stdout + done.stderr)
-        if done.returncode:
-            # The service's own log goes with the stack, and often holds the reason.
-            logs = run(*compose, "logs", "--no-color", "db2json", env=env, check=False)
-            (log.parent / "e2e-db2json.log").write_text(logs.stdout)
-            failed = re.findall(r"^test (\S+) \.\.\. FAILED", done.stdout, re.M)
-            raise Failed(f"{', '.join(failed) or 'did not run'} ({show(log)})")
-    finally:
-        run(*compose, "down", "--volumes", env=env, check=False)
+    done = run(*command, env=db2.env, check=False)
+    log.write_text(done.stdout + done.stderr)
+    if done.returncode:
+        # The service's own log goes with the stack, and often holds the reason.
+        logs = db2.compose("logs", "--no-color", "db2json", check=False)
+        (log.parent / "e2e-db2json.log").write_text(logs.stdout)
+        failed = re.findall(r"^test (\S+) \.\.\. FAILED", done.stdout, re.M)
+        raise Failed(f"{', '.join(failed) or 'did not run'} ({show(log)})")
 
 
 def report(version, name, work):
@@ -429,7 +493,8 @@ def build():
 
 
 def run_version(version, digest, index, args):
-    db2 = Db2(version, digest)
+    e2e_too = args.e2e or args.e2e_only
+    db2 = ComposeDb2(version, digest, index) if e2e_too else Db2(version, digest)
     had_image = not run("docker", "image", "inspect", db2.image, check=False).returncode
 
     def start():
@@ -440,13 +505,11 @@ def run_version(version, digest, index, args):
     try:
         if not report(version, "start", start):
             return False
-        for case in CASES:
+        for case in () if args.e2e_only else CASES:
             if not args.case or case.name in args.case:
                 passed &= report(version, case.name, lambda: run_case(db2, case, args.bless))
-        if args.e2e:
-            if not args.keep:
-                db2.remove()  # frees memory for the second Db2
-            passed &= report(version, "e2e", lambda: e2e(db2, index))
+        if e2e_too:
+            passed &= report(version, "e2e", lambda: e2e(db2))
         return passed
     finally:
         if not args.keep:
@@ -455,19 +518,26 @@ def run_version(version, digest, index, args):
             run("docker", "image", "rm", db2.image, check=False)
 
 
-def main():
+def versions():
+    """Each version that can be tested, with its image's digest."""
     lines = (ROOT / "docker/db2-versions.txt").read_text().splitlines()
-    versions = dict(line.split() for line in lines if line and not line.startswith("#"))
+    return dict(line.split() for line in lines if line and not line.startswith("#"))
+
+
+def main():
+    known = versions()
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("versions", nargs="*", help=", ".join(versions))
+    parser.add_argument("versions", nargs="*", help=", ".join(known))
     parser.add_argument("--all", action="store_true", help="every version")
     parser.add_argument("--case", action="append", choices=[c.name for c in CASES])
     parser.add_argument(
         "--jobs", type=int, default=2, help="versions at a time; each takes 1 GB of memory"
     )
-    parser.add_argument("--e2e", action="store_true", help="also run tests/e2e_cdc.rs")
+    tests = parser.add_mutually_exclusive_group()
+    tests.add_argument("--e2e", action="store_true", help="then run tests/e2e_cdc.rs")
+    tests.add_argument("--e2e-only", action="store_true", help="run only tests/e2e_cdc.rs")
     parser.add_argument("--keep", action="store_true", help="leave the container for the next run")
     parser.add_argument(
         "--prune", action="store_true", help="delete each image this run had to download"
@@ -478,15 +548,16 @@ def main():
         help="rewrite live.jsonl, and save the capture of a new fixture; check both by hand",
     )
     args = parser.parse_args()
-    chosen = list(versions) if args.all else args.versions
-    if not chosen or set(chosen) - set(versions):
-        parser.error(f"name a version, or --all: {', '.join(versions)}")
+    chosen = list(known) if args.all else args.versions
+    if not chosen or set(chosen) - set(known):
+        parser.error(f"name a version, or --all: {', '.join(known)}")
     os.chdir(ROOT)
 
-    if not report("-", "build", build):
+    # The end-to-end tests build what they need.
+    if not args.e2e_only and not report("-", "build", build):
         return 1
     with ThreadPoolExecutor(args.jobs) as pool:
-        results = pool.map(lambda v: run_version(v, versions[v], list(versions).index(v), args), chosen)
+        results = pool.map(lambda v: run_version(v, known[v], list(known).index(v), args), chosen)
     return 0 if all(list(results)) else 1
 
 

@@ -65,12 +65,19 @@ fn start(cli: Cli) -> anyhow::Result<()> {
         Command::Replay { dir } => {
             let on_error = settings.on_decode_error.unwrap_or_default();
             let (filter, gaps) = (settings.table_filter()?, settings.ignore_gaps()?);
-            replay::replay(&dir, filter, on_error, gaps, &mut |event| {
-                let line = to_ndjson(&[event]).context("serializing an event")?;
-                std::io::stdout()
-                    .write_all(&line)
-                    .context("writing to stdout")
-            })
+            replay::replay(
+                &dir,
+                filter,
+                on_error,
+                gaps,
+                settings.spill(),
+                &mut |event| {
+                    let line = to_ndjson(&[event]).context("serializing an event")?;
+                    std::io::stdout()
+                        .write_all(&line)
+                        .context("writing to stdout")
+                },
+            )
         }
         #[cfg(feature = "db2")]
         Command::Capture { dir, unfiltered } => live::capture(&settings, &dir, unfiltered),

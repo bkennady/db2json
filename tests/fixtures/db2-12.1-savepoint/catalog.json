@@ -1,0 +1,393 @@
+{
+  "database": "TESTDB",
+  "tables": [
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 4
+      },
+      "schema": "DB2INST1",
+      "name": "MATRIX_MARK",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "big_int",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 5
+      },
+      "schema": "DB2INST1",
+      "name": "S_ROWCOMP",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "A",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "B",
+          "type": {
+            "char": {
+              "len": 40,
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "D",
+          "type": {
+            "decimal": {
+              "precision": 9,
+              "scale": 2
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 6
+      },
+      "schema": "DB2INST1",
+      "name": "S_MDC",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "R",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "V",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 7
+      },
+      "schema": "DB2INST1",
+      "name": "S_PART",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "R",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "V",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 8
+      },
+      "schema": "DB2INST1",
+      "name": "S_PART",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "R",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "V",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 9
+      },
+      "schema": "DB2INST1",
+      "name": "S_PART",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "R",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "V",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 10
+      },
+      "schema": "DB2INST1",
+      "name": "S_PARTMDC",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "R",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "M",
+          "type": "integer",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 11
+      },
+      "schema": "DB2INST1",
+      "name": "S_PARTMDC",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "R",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "M",
+          "type": "integer",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 12
+      },
+      "schema": "DB2INST1",
+      "name": "S_VALUECOMP",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "A",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "B",
+          "type": {
+            "decimal": {
+              "precision": 7,
+              "scale": 2
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "C",
+          "type": {
+            "char": {
+              "len": 4,
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 13
+      },
+      "schema": "DB2INST1",
+      "name": "S_EXTENDED",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "A",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "B",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "C",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 14
+      },
+      "schema": "DB2INST1",
+      "name": "S_SPILL",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "V",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 15
+      },
+      "schema": "DB2INST1",
+      "name": "S_LOB",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "C",
+          "type": {
+            "clob": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "N",
+          "type": "integer",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "id": {
+        "tablespace": 2,
+        "object": 16
+      },
+      "schema": "DB2INST1",
+      "name": "S_PLAIN",
+      "columns": [
+        {
+          "name": "ID",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "V",
+          "type": {
+            "var_char": {
+              "encoding": "utf8"
+            }
+          },
+          "nullable": true
+        }
+      ]
+    }
+  ]
+}

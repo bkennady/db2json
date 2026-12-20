@@ -85,6 +85,7 @@ impl Spill {
 fn write_entry(out: &mut impl Write, entry: &Entry) -> io::Result<()> {
     out.write_all(&entry.lri.part1.to_le_bytes())?;
     out.write_all(&entry.lri.part2.to_le_bytes())?;
+    out.write_all(&entry.lso.to_le_bytes())?;
     out.write_all(&entry.table.tablespace.to_le_bytes())?;
     out.write_all(&entry.table.object.to_le_bytes())?;
     match &entry.op {
@@ -114,6 +115,7 @@ fn write_entry(out: &mut impl Write, entry: &Entry) -> io::Result<()> {
                 GapKind::CaptureDisabled => 2,
                 GapKind::Dictionary => 3,
                 GapKind::UnknownRecord => 4,
+                GapKind::UnmatchedUndo => 5,
             },
         ]),
     }
@@ -153,6 +155,7 @@ fn read_entry(input: &mut impl Read) -> io::Result<Entry> {
         u64::from_le_bytes(array(input)?),
         u64::from_le_bytes(array(input)?),
     );
+    let lso = u64::from_le_bytes(array(input)?);
     let table = TableId {
         tablespace: u16::from_le_bytes(array(input)?),
         object: u16::from_le_bytes(array(input)?),
@@ -182,12 +185,18 @@ fn read_entry(input: &mut impl Read) -> io::Result<Entry> {
                 2 => GapKind::CaptureDisabled,
                 3 => GapKind::Dictionary,
                 4 => GapKind::UnknownRecord,
+                5 => GapKind::UnmatchedUndo,
                 other => return Err(bad_tag(other)),
             })
         }
         other => return Err(bad_tag(other)),
     };
-    Ok(Entry { lri, table, op })
+    Ok(Entry {
+        lri,
+        lso,
+        table,
+        op,
+    })
 }
 
 fn read_image(input: &mut impl Read) -> io::Result<OwnedImage> {
@@ -243,6 +252,7 @@ mod tests {
             Op::Gap(GapKind::CaptureDisabled),
             Op::Gap(GapKind::Dictionary),
             Op::Gap(GapKind::UnknownRecord),
+            Op::Gap(GapKind::UnmatchedUndo),
         ];
         let table = TableId {
             tablespace: 2,
@@ -252,6 +262,7 @@ mod tests {
             .into_iter()
             .map(|op| Entry {
                 lri: Lri::new(1, u64::MAX),
+                lso: u64::MAX,
                 table,
                 op,
             })
@@ -270,6 +281,7 @@ mod tests {
     fn an_unknown_gap_in_the_file_is_an_error() {
         let entry = Entry {
             lri: Lri::new(1, 2),
+            lso: u64::MAX,
             table: TableId {
                 tablespace: 2,
                 object: 4,
@@ -278,8 +290,9 @@ mod tests {
         };
         let mut spill = Spill::new(&std::env::temp_dir()).unwrap();
         spill.append(&[entry]).unwrap();
-        // The gap's kind is the last byte: LRI (16), table (4), tag (1), kind.
-        spill.file.seek(SeekFrom::Start(21)).unwrap();
+        // The gap's kind is the last byte: LRI (16), LSO (8), table (4), tag (1),
+        // kind.
+        spill.file.seek(SeekFrom::Start(29)).unwrap();
         spill.file.write_all(&[9]).unwrap();
         let error = spill.pop().unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);

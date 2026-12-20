@@ -12,6 +12,13 @@ Versions below 1.0 promise no stability beyond that. 1.0 will mean that the go-l
 
 ## Unreleased
 
+- `ROLLBACK TO SAVEPOINT`: each undo now cancels exactly the change its log record names. If
+  db2json should have read that change and did not find it, it stops with a data gap of the new
+  kind `unmatched_undo` (exit status 3). It used to carry on, and could have emitted a row that was
+  rolled back. No capture from a real Db2 has shown this happen.
+- `ROLLBACK TO SAVEPOINT`, or a statement that failed part-way, no longer stops db2json with an
+  `unknown_record` gap when it undoes a LOB stored outside its row.
+- `db2json replay` now honours `SPILL_THRESHOLD_BYTES` and `SPILL_DIR`. It used to ignore them.
 - The version goes from 1.0.0 to 0.1.0: nothing had been released, and 1.0.0 promised more than
   had been shown. `metadata.source_version` in events changes with it.
 - Contracts: events, checkpoint version 1 and schema history version 1, as first
@@ -23,6 +30,9 @@ Versions below 1.0 promise no stability beyond that. 1.0 will mean that the go-l
 - Db2 11.5.9: db2json no longer stops, with an `unknown_record` gap, after an `ALTER` that changes
   how rows are laid out.
 - A DDL transaction left open no longer holds up the events of other tables. Once Db2 had
-  collected statistics on its catalog, loading two or more new tables waited for it to end.
+  collected statistics on its catalog, loading two or more new tables waited for it to end. On
+  Db2 12.1.0 and 12.1.1 they may arrive a second or so late, because db2json has to ask twice.
 - Db2 images are pinned by digest, and so is the Rust toolchain by version.
 - `scripts/matrix.py` runs every workload against each supported Db2 version.
+- `scripts/random_workload.py` checks the events of random transactions against what Db2 exports,
+  and `scripts/large_transaction.py` those of a transaction larger than db2json's memory.

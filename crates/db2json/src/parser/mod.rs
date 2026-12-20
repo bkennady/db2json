@@ -128,6 +128,9 @@ pub enum Body<'a> {
     },
     Undo {
         table: TableId,
+        /// The [`LogRecord::lso`] of the record that made the changes. Missing from
+        /// a compensation record that is not propagatable, which no capture has.
+        of: Option<u64>,
         /// In the order the changes must be undone.
         undone: Vec<Undo>,
     },
@@ -151,6 +154,9 @@ pub enum Body<'a> {
 #[derive(Debug, Clone)]
 pub struct LogRecord<'a> {
     pub lri: Lri,
+    /// Byte offset in its log stream. Only compensation records refer to others by
+    /// it, so it identifies a record but is not a position to read from.
+    pub lso: u64,
     pub stream: LogStream,
     pub tid: Tid,
     pub body: Body<'a>,
@@ -192,6 +198,7 @@ fn parse_one(buf: &[u8]) -> Result<(LogRecord<'_>, &[u8]), ParseError> {
     }
     let lri = Lri::new(cursor::u64(buf, 8)?, cursor::u64(buf, 16)?);
     let stream = log_stream(buf)?;
+    let lso = cursor::u64(buf, 40)?;
     let sqlcode = cursor::i32(buf, 52)?;
     let record = cursor::rest(buf, FILTER_DATA_LEN)?;
     let header = Header::parse(record)?;
@@ -203,7 +210,7 @@ fn parse_one(buf: &[u8]) -> Result<(LogRecord<'_>, &[u8]), ParseError> {
         },
         RecordType::Abort => Body::Abort,
         RecordType::Normal => parse_normal(body, lri)?,
-        RecordType::Compensation => parse_compensation(body, lri)?,
+        RecordType::Compensation => parse_compensation(body, lri, header.compensates)?,
         RecordType::Other(LOAD_START) => parse_load(body)?,
         RecordType::Other(TABLE_DESCRIPTOR) => parse_table_descriptor(body)?,
         RecordType::Other(_) => Body::Ignored,
@@ -216,6 +223,7 @@ fn parse_one(buf: &[u8]) -> Result<(LogRecord<'_>, &[u8]), ParseError> {
     Ok((
         LogRecord {
             lri,
+            lso,
             stream,
             tid: header.tid,
             body,
@@ -473,7 +481,7 @@ fn altered_column(body: &[u8]) -> Result<Alteration, ParseError> {
     })
 }
 
-fn parse_compensation(body: &[u8], lri: Lri) -> Result<Body<'_>, ParseError> {
+fn parse_compensation(body: &[u8], lri: Lri, of: Option<u64>) -> Result<Body<'_>, ParseError> {
     if cursor::u8(body, 0)? != DMS {
         return Ok(Body::Ignored);
     }
@@ -481,6 +489,7 @@ fn parse_compensation(body: &[u8], lri: Lri) -> Result<Body<'_>, ParseError> {
     let one = |undo| {
         Ok(Body::Undo {
             table,
+            of,
             undone: vec![undo],
         })
     };
@@ -498,8 +507,11 @@ fn parse_compensation(body: &[u8], lri: Lri) -> Result<Body<'_>, ParseError> {
                 .rev()
                 .map(|i| Ok(Undo::Insert(rid(body, 20 + i * 8)?)))
                 .collect::<Result<_, ParseError>>()?;
-            Ok(Body::Undo { table, undone })
+            Ok(Body::Undo { table, of, undone })
         }
+        // Undo 211, the start of data stored outside the row. Neither holds a row, and
+        // 211 comes in a record type we ignore.
+        212 => Ok(Body::Ignored),
         function => Ok(unknown_dms(function, table, lri)),
     }
 }
@@ -557,6 +569,13 @@ pub(crate) mod testing {
         out.extend([0, 0, 0, 0, 0, tid, 0, 0]);
         out.resize(out.len() + header_len - 40, 0);
         out.extend(body);
+        out
+    }
+
+    /// A compensation record for the record at `of`.
+    pub fn compensation(stream: u16, tid: u8, lsn: u64, of: u64, body: &[u8]) -> Vec<u8> {
+        let mut out = record_on(stream, 0x43, tid, lsn, body);
+        out[112..120].copy_from_slice(&of.to_le_bytes());
         out
     }
 
@@ -847,7 +866,7 @@ mod tests {
             let body = records(&buf).next().unwrap().unwrap().body;
             assert_eq!(body, unknown, "normal {function}");
         }
-        for function in [108, 172, 212, 200] {
+        for function in [108, 172, 200] {
             let buf = record(0x43, 1, 10, &dms(function, 1, &[0; 8]));
             let body = records(&buf).next().unwrap().unwrap().body;
             assert_eq!(body, unknown, "compensation {function}");

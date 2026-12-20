@@ -1,11 +1,29 @@
-# Every workload, and the end-to-end tests, against each Db2 version in
-# docker/db2-versions.txt. Takes a Db2 server per version, so not on every push.
+# Everything that needs a Db2 server: the workloads, the end-to-end tests, random SQL and
+# a transaction larger than db2json's memory.
+#
+# Pull requests that could change the result run it on the newest 12.1 and 11.5. Every version
+# in docker/db2-versions.txt runs once a week, and by hand before a release. The images are
+# pinned, so more often would repeat the same answers, except for the random SQL.
 name: db2-matrix
 
 on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "tests/**"
+      - "docker/**"
+      - "scripts/**"
+      - "Cargo.*"
+      - "rust-toolchain.toml"
+      - ".github/workflows/db2-matrix.yml"
   schedule:
-    - cron: "17 3 * * *"
+    - cron: "17 3 * * 0"
   workflow_dispatch:
+
+# A new push to a pull request replaces the run for the one before.
+concurrency:
+  group: db2-matrix-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -18,25 +36,47 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: read
-        run: echo "list=$(grep -v '^#' docker/db2-versions.txt | cut -d' ' -f1 | jq -Rsc 'split("\n")[:-1]')" >> "$GITHUB_OUTPUT"
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          versions=$(grep -v '^#' docker/db2-versions.txt | cut -d' ' -f1)
+          if [ "$EVENT" = pull_request ]; then
+            # The file lists the oldest first.
+            versions=$(for line in 11.5 12.1; do grep "^$line\." <<< "$versions" | tail -1; done)
+          fi
+          echo "list=$(jq -Rsc 'split("\n")[:-1]' <<< "$versions")" >> "$GITHUB_OUTPUT"
 
   matrix:
     needs: versions
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         version: ${{ fromJSON(needs.versions.outputs.list) }}
+        # Side by side, each with a Db2 of its own: the end-to-end tests take as long as
+        # everything else together.
+        part: [workloads, e2e]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Two Db2 images do not fit beside what the runner comes with.
       - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
       - run: rustup show active-toolchain || rustup toolchain install
-      - run: scripts/matrix.py ${{ matrix.version }} --e2e
+      - if: matrix.part == 'e2e'
+        run: scripts/matrix.py ${{ matrix.version }} --e2e-only
+      - if: matrix.part == 'workloads'
+        run: scripts/matrix.py ${{ matrix.version }}
+      # New seeds each time; the log names them, and a failure leaves its capture below.
+      - if: ${{ !cancelled() && matrix.part == 'workloads' }}
+        run: scripts/random_workload.py ${{ matrix.version }} --runs ${{ github.event_name == 'pull_request' && 3 || 10 }}
+      - if: ${{ !cancelled() && matrix.part == 'workloads' }}
+        run: scripts/large_transaction.py ${{ matrix.version }}
       # Workloads are synthetic, so captures of them hold nobody's data.
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: matrix-${{ matrix.version }}
-          path: target/matrix
+          name: matrix-${{ matrix.version }}-${{ matrix.part }}
+          path: |
+            target/matrix
+            target/random
+            target/large

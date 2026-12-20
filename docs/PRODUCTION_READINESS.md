@@ -30,10 +30,11 @@ Updated 2026-12-19. Items not listed have not been started.
 | Item | State |
 |---|---|
 | 0.1 | Done: merged |
-| 0.3, 0.4 | Written, not yet run on GitHub: `.github/workflows/ci.yml` and `db2-matrix.yml` (nightly). Making a red check block a merge is a repository setting |
+| 0.3, 0.4 | `.github/workflows/ci.yml` runs on every pull request. `db2-matrix.yml` is written, not yet run on GitHub: two Db2 versions on pull requests that touch code, tests, scripts or Docker files, every version weekly and by hand. Making a red check block a merge is a repository setting |
 | 0.5, 0.6, 0.7 | Done |
 | 1.7 | Done: compile-time size checks in `client.rs` |
 | 5.1 | Done, except recording in the binary which Db2 client it was built against |
+| 1.6, randomized | Against a real Db2: `scripts/random_workload.py`. Not the offline property test, fuzzing or crash tests of the state files |
 | 6, version differences | `scripts/matrix.py` runs every workload, live and replayed, on each version in `docker/db2-versions.txt` |
 
 Also found and fixed on the way: a `TRUNCATE` in a transaction that rolls back was lost, though Db2 does not undo

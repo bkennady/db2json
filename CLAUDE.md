@@ -14,6 +14,8 @@ cargo test --test e2e_cdc -- --ignored              # Docker; run after touching
 scripts/check-db2.sh                                # clippy with --features db2
 scripts/matrix.py 12.1.6.0                          # Docker; every workload, live and replayed; one line per case
 scripts/matrix.py 11.5.9.0 12.1.6.0 --e2e           # the same plus e2e_cdc, on other Db2 versions
+scripts/random_workload.py 12.1.6.0                 # Docker; random SQL, events checked against Db2's own export
+scripts/large_transaction.py 12.1.6.0               # Docker; 100,000 rows, with 128 MB of memory
 docker compose -f docker/docker-compose.yml build db2json   # full build with --features db2
 ```
 
