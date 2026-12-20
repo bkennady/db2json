@@ -17,7 +17,8 @@ services:
       - db2_data:/database
       - ./db2-init:/var/custom:ro
     healthcheck:
-      test: ["CMD-SHELL", "test -f /tmp/cdc_ready && su - db2inst1 -c 'db2 connect to TESTDB && db2 connect reset'"]
+      # `exit` for the reason given in db2-init/01_enable_cdc.sh.
+      test: ["CMD-SHELL", "test -f /tmp/cdc_ready && su - db2inst1 -c 'db2 connect to TESTDB && db2 connect reset; exit'"]
       interval: 15s
       timeout: 30s
       retries: 60

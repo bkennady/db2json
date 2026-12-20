@@ -30,7 +30,8 @@ Versions below 1.0 promise no stability beyond that. 1.0 will mean that the go-l
 - Db2 11.5.9: db2json no longer stops, with an `unknown_record` gap, after an `ALTER` that changes
   how rows are laid out.
 - A DDL transaction left open no longer holds up the events of other tables. Once Db2 had
-  collected statistics on its catalog, loading two or more new tables waited for it to end.
+  collected statistics on its catalog, loading two or more new tables waited for it to end. On
+  Db2 12.1.0 and 12.1.1 they may arrive a second or so late, because db2json has to ask twice.
 - Db2 images are pinned by digest, and so is the Rust toolchain by version.
 - `scripts/matrix.py` runs every workload against each supported Db2 version.
 - `scripts/random_workload.py` checks the events of random transactions against what Db2 exports,

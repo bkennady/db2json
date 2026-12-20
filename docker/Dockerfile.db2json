@@ -17,8 +17,11 @@ WORKDIR /src
 COPY rust-toolchain.toml .
 RUN rustup toolchain install
 COPY . .
+# The cached target directory outlives the sources. Cargo compares times, and COPY keeps
+# them, so after a build of a newer checkout it would take an older one for already built.
 RUN --mount=type=cache,target=/opt/cargo/registry --mount=type=cache,target=/src/target \
-    cargo clippy --locked --workspace --all-targets --features db2json/db2 -- -D warnings \
+    find . -path ./target -prune -o -type f -exec touch {} + \
+ && cargo clippy --locked --workspace --all-targets --features db2json/db2 -- -D warnings \
  && cargo build --locked --release --features db2 \
  && cp target/release/db2json /usr/local/bin/db2json
 
