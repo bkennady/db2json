@@ -11,6 +11,8 @@ license.workspace = true
 default = []
 # Live log reading. Needs IBM's headers at build time and libdb2.so at run time.
 db2 = ["dep:db2-sys"]
+# The Kafka sink. Compiles librdkafka and OpenSSL: needs a C compiler, make and perl.
+kafka = ["dep:futures-util", "dep:rdkafka"]
 
 [lints]
 workspace = true
@@ -18,10 +20,13 @@ workspace = true
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive", "env"] }
 db2-sys = { path = "../db2-sys", optional = true }
 encoding_rs = "0.8"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
+rdkafka = { version = "0.40", default-features = false, features = ["tokio", "libz", "ssl-vendored"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -59,3 +64,11 @@ path = "../../tests/savepoint.rs"
 [[test]]
 name = "history"
 path = "../../tests/history.rs"
+
+[[test]]
+name = "debezium"
+path = "../../tests/debezium.rs"
+
+[[test]]
+name = "e2e_debezium"
+path = "../../tests/e2e_debezium.rs"

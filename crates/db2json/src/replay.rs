@@ -95,7 +95,7 @@ pub fn replay(
         let record = record.context("parsing the saved log")?;
         order.check(&record)?;
         if let Some(tx) = transactions.apply(record)? {
-            decoder.decode(tx, emit)?;
+            decoder.decode(tx, &mut |change| emit(change.event))?;
         }
     }
     Ok(())

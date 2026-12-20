@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use db2json::checkpoint::{CheckpointStore, Position};
 use db2json::decode::{Decoder, OnDecodeError, TableFilter};
-use db2json::event::ChangeEvent;
+use db2json::event::{Change, ChangeEvent};
 use db2json::gaps::IgnoredGaps;
 use db2json::history::History;
 use db2json::lri::Lri;
@@ -137,6 +137,7 @@ impl Catalog for Db {
                 id: *id,
                 name: table.name.clone(),
                 alter_time: altered(id, table).to_string(),
+                key_columns: 0,
             })
             .collect())
     }
@@ -164,8 +165,9 @@ struct Collect(Arc<Mutex<Vec<ChangeEvent>>>);
 
 #[async_trait]
 impl EventSink for Collect {
-    async fn send_batch(&mut self, events: &[ChangeEvent]) -> Result<(), SinkError> {
-        self.0.lock().unwrap().extend_from_slice(events);
+    async fn send_batch(&mut self, changes: &[Change]) -> Result<(), SinkError> {
+        let events = changes.iter().map(|c| c.event.clone());
+        self.0.lock().unwrap().extend(events);
         Ok(())
     }
 }

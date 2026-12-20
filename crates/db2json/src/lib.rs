@@ -13,6 +13,7 @@ pub mod checkpoint;
 #[cfg(feature = "db2")]
 pub mod client;
 pub mod config;
+pub mod debezium;
 pub mod decode;
 pub mod event;
 pub mod gaps;

@@ -2,17 +2,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use anyhow::{Context, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::event::{ChangeEvent, Metadata, Operation};
+use crate::event::{Change, ChangeEvent, Metadata, Operation};
 use crate::gaps::{DataGap, IgnoredGaps};
 use crate::history::{History, InForce};
 use crate::lri::Lri;
 use crate::parser::dms_row::{self, Row};
 use crate::parser::{Rid, TableId};
-use crate::schema::{TableName, TableSchema};
+use crate::schema::{TableInfo, TableName, TableSchema};
 use crate::topology::Topology;
 use crate::tx_buffer::{Entry, Op, OwnedImage, Transaction};
 
@@ -273,7 +274,7 @@ impl Decoder {
     pub fn decode(
         &mut self,
         tx: Transaction,
-        emit: &mut dyn FnMut(ChangeEvent) -> anyhow::Result<()>,
+        emit: &mut dyn FnMut(Change) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let info = TxInfo {
             tx_id: tx.tid.to_string(),
@@ -287,6 +288,7 @@ impl Decoder {
             commit_lri: tx.commit_lri,
         };
         let mut moved = Moved::default();
+        let mut infos: HashMap<TableId, Arc<TableInfo>> = HashMap::new();
         let mut tx_seq = 0;
 
         for op in tx.into_ops() {
@@ -341,7 +343,7 @@ impl Decoder {
                 _ if op.is_internal() => Ok(None),
                 _ => Err(unreadable(table, &definition)),
             };
-            let event = match decoded {
+            let change = match decoded {
                 Ok(Some(parts)) => parts,
                 Ok(None) => continue,
                 Err(e) if self.on_error == OnDecodeError::Skip => {
@@ -350,7 +352,28 @@ impl Decoder {
                 }
                 Err(e) => return Err(e.context(format!("decoding the change at LRI {lri}"))),
             };
-            emit(self.event(event, &info, tx_seq, lri))?;
+            let InForce::Table(schema) = &definition else {
+                unreachable!("only a table with a definition decodes to a change")
+            };
+            let key = self.history.key(table, lri);
+            // Nearly always the same as for the row before, so not copied each time.
+            let table = match infos.get(&table) {
+                Some(known) if known.schema == **schema && known.key.as_deref() == key => {
+                    Arc::clone(known)
+                }
+                _ => {
+                    let new = Arc::new(TableInfo {
+                        schema: schema.clone().into_owned(),
+                        key: key.map(<[String]>::to_vec),
+                    });
+                    infos.insert(table, Arc::clone(&new));
+                    new
+                }
+            };
+            emit(Change {
+                event: self.event(change, &info, tx_seq, lri),
+                table,
+            })?;
             tx_seq += 1;
         }
         Ok(())

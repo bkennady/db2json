@@ -13,7 +13,7 @@ use crate::decode::{OnDecodeError, TableFilter};
 use crate::gaps::IgnoredGaps;
 use crate::lri::Lri;
 use crate::pipeline;
-use crate::sink::HttpConfig;
+use crate::sink::{HttpConfig, KafkaConfig};
 use crate::tx_buffer::SpillConfig;
 
 /// Every setting, all optional, as given by one source.
@@ -69,6 +69,16 @@ pub struct Settings {
     /// Delivery attempts before exiting; 0 retries forever
     #[arg(long, global = true, env = "SINK_HTTP_MAX_ATTEMPTS")]
     pub sink_http_max_attempts: Option<u32>,
+    /// Brokers for the kafka sink: HOST:PORT, comma separated
+    #[arg(long, global = true, env = "SINK_KAFKA_BROKERS")]
+    pub sink_kafka_brokers: Option<String>,
+    /// First part of each topic name: PREFIX.SCHEMA.TABLE
+    #[arg(long, global = true, env = "SINK_KAFKA_TOPIC_PREFIX")]
+    pub sink_kafka_topic_prefix: Option<String>,
+    /// File of librdkafka settings, one NAME=VALUE on each line, such as those for
+    /// TLS and SASL
+    #[arg(long, global = true, env = "SINK_KAFKA_PROPERTIES_FILE")]
+    pub sink_kafka_properties_file: Option<PathBuf>,
     /// Most events in one delivery
     #[arg(long, global = true, env = "BATCH_SIZE")]
     pub batch_size: Option<usize>,
@@ -116,7 +126,8 @@ impl Settings {
         first_set!(self, other;
             dsn, start_from, tables, exclude_tables, poll_interval_ms, log_buffer_bytes, on_decode_error,
             ignore_gaps, checkpoint_path, sink_mode, sink_http_url, sink_http_authorization,
-            sink_http_timeout_ms, sink_http_max_attempts, batch_size, spill_threshold_bytes,
+            sink_http_timeout_ms, sink_http_max_attempts, sink_kafka_brokers,
+            sink_kafka_topic_prefix, sink_kafka_properties_file, batch_size, spill_threshold_bytes,
             spill_dir, allow_purescale,
         )
     }
@@ -167,6 +178,28 @@ impl Settings {
                 authorization: self.sink_http_authorization.clone(),
                 max_attempts: self.sink_http_max_attempts.unwrap_or(0),
             }),
+            SinkMode::Kafka => {
+                ensure!(
+                    cfg!(feature = "kafka"),
+                    "this build has no kafka sink; rebuild with `--features kafka`"
+                );
+                let needed = |value: &Option<String>, name| {
+                    value
+                        .clone()
+                        .filter(|v| !v.is_empty())
+                        .with_context(|| format!("the kafka sink needs {name}"))
+                };
+                SinkConfig::Kafka(KafkaConfig {
+                    brokers: needed(&self.sink_kafka_brokers, "SINK_KAFKA_BROKERS")?,
+                    topic_prefix: needed(&self.sink_kafka_topic_prefix, "SINK_KAFKA_TOPIC_PREFIX")?,
+                    properties: self
+                        .sink_kafka_properties_file
+                        .as_deref()
+                        .map(read_properties)
+                        .transpose()?
+                        .unwrap_or_default(),
+                })
+            }
         })
     }
 
@@ -187,6 +220,24 @@ impl Settings {
             dir: self.spill_dir.clone().unwrap_or(defaults.dir),
         }
     }
+}
+
+/// Reads `NAME=VALUE` lines. Blank lines and those starting with `#` do not count.
+fn read_properties(path: &Path) -> anyhow::Result<Vec<(String, Secret)>> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    text.lines()
+        .enumerate()
+        .map(|(i, line)| (i + 1, line.trim()))
+        .filter(|(_, line)| !line.is_empty() && !line.starts_with('#'))
+        .map(|(number, line)| {
+            // Without the line itself, which may hold a password.
+            let (name, value) = line
+                .split_once('=')
+                .with_context(|| format!("{} line {number} is not NAME=VALUE", path.display()))?;
+            Ok((name.trim().to_string(), Secret(value.trim().to_string())))
+        })
+        .collect()
 }
 
 /// A string that never shows up in logs.
@@ -250,11 +301,14 @@ pub enum SinkMode {
     #[default]
     Stdout,
     Http,
+    /// Kafka, in Debezium's format
+    Kafka,
 }
 
 pub enum SinkConfig {
     Stdout,
     Http(HttpConfig),
+    Kafka(KafkaConfig),
 }
 
 #[cfg(test)]
@@ -412,6 +466,36 @@ mod tests {
         let bad: Settings = toml::from_str("exclude_tables = [\"AUDIT\"]").unwrap();
         let error = format!("{:#}", bad.table_filter().unwrap_err());
         assert!(error.starts_with("EXCLUDE_TABLES"), "{error}");
+    }
+
+    #[test]
+    fn kafka_properties_are_read_without_showing_them_in_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kafka.properties");
+        std::fs::write(
+            &path,
+            "# TLS\n\nsecurity.protocol = ssl\nsasl.password=a=b\n",
+        )
+        .unwrap();
+        let read: Vec<_> = read_properties(&path)
+            .unwrap()
+            .into_iter()
+            .map(|(name, value)| (name, value.0))
+            .collect();
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            read,
+            [
+                pair("security.protocol", "ssl"),
+                pair("sasl.password", "a=b")
+            ]
+        );
+        std::fs::write(&path, "a=b\nhunter2\n").unwrap();
+        let error = format!("{:#}", read_properties(&path).unwrap_err());
+        assert!(
+            error.contains("line 2") && !error.contains("hunter2"),
+            "{error}"
+        );
     }
 
     #[test]

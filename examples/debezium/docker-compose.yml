@@ -1,0 +1,122 @@
+# Db2 -> db2json -> Kafka -> Debezium's JDBC sink connector -> Postgres. See README.md.
+# For trying out only: one broker, default passwords, no TLS.
+name: db2json-debezium
+
+services:
+  db2:
+    extends:
+      file: ../../docker/docker-compose.yml
+      service: db2
+    ports: !override
+      - "127.0.0.1:${DB2_PORT:-50001}:50000"
+
+  db2json:
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile.db2json
+    image: db2json:example
+    platform: linux/amd64
+    depends_on:
+      db2:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      DB2_DSN: "DATABASE=TESTDB;HOSTNAME=db2;PORT=50000;PROTOCOL=TCPIP;UID=db2inst1;PWD=${DB2_PASSWORD:-Password123!};"
+      SINK_MODE: kafka
+      SINK_KAFKA_BROKERS: kafka:9092
+      # Topics are named db2.SCHEMA.TABLE.
+      SINK_KAFKA_TOPIC_PREFIX: db2
+    volumes:
+      - db2json_state:/var/lib/db2json
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+  kafka:
+    image: apache/kafka:4.3.2@sha256:852a0d49fc4e656b022e7f23785411802c9a088c78a7c5e39f33969de9c227a7
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 5s
+      timeout: 15s
+      retries: 20
+
+  postgres:
+    image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+    environment:
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP: the server that runs while the database is being created has none.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # Kafka Connect with Debezium's connectors.
+  connect:
+    image: quay.io/debezium/connect:3.8.0.Final@sha256:fd1f0fec34583ad359bd4bc1ce0e03e736397e4b83a36df3c8cbf56a4467fbdf
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: connect
+      CONFIG_STORAGE_TOPIC: connect_configs
+      OFFSET_STORAGE_TOPIC: connect_offsets
+      STATUS_STORAGE_TOPIC: connect_statuses
+      # The JDBC sink writes when Connect commits offsets. The default is a minute.
+      OFFSET_FLUSH_INTERVAL_MS: 1000
+    ports:
+      - "127.0.0.1:${CONNECT_PORT:-8083}:8083"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8083/connectors"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+
+  # Registers the connector, then exits.
+  connect-setup:
+    image: quay.io/debezium/connect:3.8.0.Final@sha256:fd1f0fec34583ad359bd4bc1ce0e03e736397e4b83a36df3c8cbf56a4467fbdf
+    depends_on:
+      connect:
+        condition: service_healthy
+    entrypoint:
+      - curl
+      - --fail-with-body
+      - --silent
+      - --show-error
+      - --retry
+      - "10"
+      - --retry-all-errors
+      - --request
+      - PUT
+      - --header
+      - "Content-Type: application/json"
+      - --data
+      - "@/jdbc-sink.json"
+      - http://connect:8083/connectors/postgres-sink/config
+    volumes:
+      - ./jdbc-sink.json:/jdbc-sink.json:ro
+
+volumes:
+  db2_data:
+  db2json_state:
+  kafka_data:
+  postgres_data:

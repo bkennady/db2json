@@ -1,7 +1,8 @@
 # db2json
 
 Change data capture for IBM Db2 LUW. Reads the transaction log through IBM's `db2ReadLog`
-API and emits each committed row change as one line of JSON, to stdout or an HTTP endpoint.
+API and emits each committed row change as one line of JSON, to stdout or an HTTP endpoint, or to
+Kafka in Debezium's format.
 
 ```json
 {"metadata":{"source":"db2json","database":"TESTDB","schema":"DB2INST1","table":"ORDERS","operation":"UPDATE","tx_id":"00000000000004A2","tx_seq":0,"lri":{"type":1,"part1":412,"part2":8910421},"commit_ts":"2026-12-15T19:22:04Z","commit_lri":{"type":1,"part1":412,"part2":8910433},"source_version":"0.1.0"},"before":{"ORDER_ID":1001,"STATUS":"PENDING","AMOUNT":"149.50"},"after":{"ORDER_ID":1001,"STATUS":"SHIPPED","AMOUNT":"149.50"}}
@@ -64,11 +65,14 @@ are the variable names in kebab case (`--batch-size`), TOML keys in snake case
 | `EXCLUDE_TABLES` | none | Same form; never emitted, even if `TABLES` includes them |
 | `START_FROM` | `current` | Without a checkpoint: `current`, `activation` or `PART1:PART2` |
 | `CHECKPOINT_PATH` | `checkpoint.json` | In the image: `/var/lib/db2json/checkpoint.json` |
-| `SINK_MODE` | `stdout` | `stdout` or `http` |
+| `SINK_MODE` | `stdout` | `stdout`, `http` or `kafka` |
 | `SINK_HTTP_URL` | | Required for `http` |
 | `SINK_HTTP_AUTHORIZATION` | | `Authorization` header value |
 | `SINK_HTTP_TIMEOUT_MS` | `30000` | Request timeout |
 | `SINK_HTTP_MAX_ATTEMPTS` | `0` | `0` retries forever |
+| `SINK_KAFKA_BROKERS` | | Required for `kafka`: `HOST:PORT`, comma separated |
+| `SINK_KAFKA_TOPIC_PREFIX` | | Required for `kafka`; see [Kafka](#kafka) |
+| `SINK_KAFKA_PROPERTIES_FILE` | none | More [librdkafka settings](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md), one `NAME=VALUE` on each line, such as `security.protocol` and `sasl.password` |
 | `BATCH_SIZE` | `500` | Maximum events per delivery |
 | `POLL_INTERVAL_MS` | `200` | Pause at the end of the log; see [Load on the database](#load-on-the-database) |
 | `LOG_BUFFER_BYTES` | `1048576` | Read buffer, at least `65536` |
@@ -132,6 +136,39 @@ The list covers `before` and `after` together; a non-null value in either is val
 
 On pureScale, `metadata.log_stream` names the member's log stream the transaction ran in.
 `tx_id` is only unique within one stream. The field is absent on other databases.
+
+### Kafka
+
+`SINK_MODE=kafka` writes what a Debezium source connector would: JSON with its schema, one topic for
+each table, named `PREFIX.SCHEMA.TABLE`, with the primary key as the message key.
+[examples/debezium](examples/debezium) is a full setup that applies the changes to Postgres.
+
+- **Operations:** `op` is `c`, `u`, `d` or `t` (truncate). A delete is followed by a tombstone. An
+  update of the primary key becomes a delete, a tombstone and a create.
+- **Position:** `source` has `lri`, `commit_lri`, `tx_id` and `tx_seq`, as in `metadata`. Delivery is
+  at least once here too.
+- **Unavailable values** are left out of the row and its schema, not sent as null, and named in
+  `source.unavailable_columns`.
+- **Order:** everything goes to partition 0, so that each table's changes stay in commit order, also
+  a `TRUNCATE` and changes to a table without a primary key. More partitions stay empty.
+- **Topics** are created by the broker if it allows that. Characters Kafka does not allow become `_`.
+  db2json stops if two tables would then share a topic.
+- **The primary key** is the last one db2json saw. After a change of key, rows written just before it
+  may arrive under the new one.
+- A batch is accepted when all in-sync replicas have it. db2json waits for a broker that is away, and
+  stops if Kafka refuses a message.
+
+| Db2 type | Kafka Connect or Debezium type |
+|---|---|
+| `SMALLINT`, `INTEGER`, `BIGINT`, `REAL`, `DOUBLE`, `BOOLEAN` | `int16`, `int32`, `int64`, `float`, `double`, `boolean` |
+| `DECIMAL` | `org.apache.kafka.connect.data.Decimal` |
+| `DATE`, `TIME` | `io.debezium.time.Date`, `io.debezium.time.Time` |
+| `TIMESTAMP(0)` to `(3)`, `(4)` to `(6)` | `io.debezium.time.Timestamp`, `io.debezium.time.MicroTimestamp` |
+| `TIMESTAMP(7)` to `(12)`, `DECFLOAT` | string, which keeps every digit |
+| `BINARY`, `VARBINARY`, `BLOB`, `FOR BIT DATA` | bytes |
+| other text types | string |
+
+`NaN` and infinity in a `REAL` or `DOUBLE` have no such form, and stop db2json.
 
 ## Data gaps
 
@@ -237,6 +274,8 @@ checks which tables have `DATA CAPTURE CHANGES`.
 ```sh
 cargo test                                # offline, no IBM software needed
 cargo test --test e2e_cdc -- --ignored    # end to end, needs Docker
+cargo test --features kafka               # also the Kafka sink; compiles librdkafka
+cargo test --test e2e_debezium -- --ignored  # Db2 to Postgres through Debezium, needs Docker
 scripts/check-db2.sh                      # clippy with the `db2` feature
 scripts/matrix.py 11.5.9.0 12.1.6.0       # every workload against these Db2 versions
 scripts/random_workload.py 12.1.6.0       # random SQL, checked against Db2's own data
@@ -270,6 +309,8 @@ IBM's files are in this repository. There are three ways to get them:
   ```sh
   DB2_HOME=/opt/ibm/db2/V12.1 cargo build --release --features db2
   ```
+
+  Add `,kafka` for the Kafka sink, which also needs a C compiler, make and perl.
 
   To run it, put `$DB2_HOME/lib64` on `LD_LIBRARY_PATH` and set `DB2INSTANCE` to a Db2 instance,
   because `libdb2` will not connect without one. A client instance (`db2icrt -s client`) is

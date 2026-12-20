@@ -9,7 +9,7 @@ use tokio::time::Instant;
 
 use super::{EventSink, SinkError};
 use crate::config::Secret;
-use crate::event::{ChangeEvent, to_ndjson};
+use crate::event::{Change, to_ndjson};
 
 const FIRST_RETRY: Duration = Duration::from_millis(250);
 const MAX_RETRY: Duration = Duration::from_secs(30);
@@ -109,7 +109,7 @@ impl HttpSink {
 }
 
 /// Completes when shutdown has been requested and its deadline has passed.
-async fn deadline(mut shutdown: Shutdown) {
+pub(super) async fn deadline(mut shutdown: Shutdown) {
     let requested = shutdown
         .wait_for(Option::is_some)
         .await
@@ -129,8 +129,8 @@ enum Attempt {
 
 #[async_trait]
 impl EventSink for HttpSink {
-    async fn send_batch(&mut self, events: &[ChangeEvent]) -> Result<(), SinkError> {
-        let body = to_ndjson(events).context("serializing events")?;
+    async fn send_batch(&mut self, changes: &[Change]) -> Result<(), SinkError> {
+        let body = to_ndjson(changes.iter().map(|c| &c.event)).context("serializing events")?;
         let mut delay = FIRST_RETRY;
         let mut attempt = 1;
         loop {

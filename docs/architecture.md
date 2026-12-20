@@ -19,6 +19,7 @@
 | `history` | Which definition each table had at each point in the log. |
 | `parser::dms_row` | Decodes one row image using a table definition. |
 | `decode` | Turns a committed transaction into events. |
+| `debezium` | Turns events into Kafka messages in Debezium's format. |
 | `pipeline` | Runs the above and connects it to the sink. |
 | `checkpoint` | Saves how far delivery has got. |
 | `replay` | Decodes a saved capture offline. |
@@ -112,6 +113,12 @@ force at its own LRI.
 - Definitions are loaded many to a query, because Db2 spends far longer preparing a query than
   finding a table. The query reaches each table through an index, so it does not wait for an open
   change to a table outside the batch.
+- The primary key is kept beside the definition, not in it: rows decode the same with any key, and a
+  key that changes alone must not look like a definition changed without a log record. Dropping a key
+  does not move `ALTER_TIME`, so the same query also returns the number of key columns. If that
+  differs, the table is loaded when a row of it arrives and not before, because the change may be
+  uncommitted and loading would wait for it. `INVALIDATE_TIME` alone is no reason to load a table:
+  `CREATE INDEX` moves it too, and a long one would hold up every table.
 - It is saved beside the checkpoint (`checkpoint.schemas.json`) before any event that depends
   on it is sent, so it is never behind the checkpoint. On restart, what lies before the restart
   position is forgotten. A checkpoint older than the history is refused. Without a file it
@@ -122,6 +129,10 @@ force at its own LRI.
 **Large transactions go to disk whole.** Once a transaction passes the threshold, everything
 it holds is written out as a segment, so memory does not grow with its row count. Undo works
 newest first, so it reads back the last segment, then the one before.
+
+**Kafka gets one partition per table.** A `TRUNCATE` and a table without a primary key have no
+message key to order them by, so anything but a single partition could apply them out of order. A
+value the log does not carry is left out of the message: a receiver would store a null.
 
 **Shutdown abandons the current transaction.** The checkpoint moves only after a whole
 transaction is delivered, so stopping part-way through repeats events and loses none. A

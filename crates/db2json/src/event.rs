@@ -1,9 +1,12 @@
 //! The JSON contract. One [`ChangeEvent`] is one line of output.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::lri::Lri;
+use crate::schema::TableInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -57,8 +60,17 @@ pub struct ChangeEvent {
     pub after: Option<Map<String, Value>>,
 }
 
+/// An event on its way to a sink, with what its JSON does not say of the table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Change {
+    pub event: ChangeEvent,
+    pub table: Arc<TableInfo>,
+}
+
 /// Serializes events as newline-delimited JSON, each line terminated.
-pub fn to_ndjson(events: &[ChangeEvent]) -> serde_json::Result<Vec<u8>> {
+pub fn to_ndjson<'a>(
+    events: impl IntoIterator<Item = &'a ChangeEvent>,
+) -> serde_json::Result<Vec<u8>> {
     let mut out = Vec::new();
     for event in events {
         serde_json::to_writer(&mut out, event)?;

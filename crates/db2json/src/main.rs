@@ -257,6 +257,10 @@ mod live {
         let sink: Box<dyn EventSink> = match sink {
             SinkConfig::Stdout => Box::new(StdoutSink),
             SinkConfig::Http(config) => Box::new(HttpSink::new(config, shutdown)?),
+            #[cfg(feature = "kafka")]
+            SinkConfig::Kafka(config) => Box::new(db2json::sink::KafkaSink::new(config, shutdown)?),
+            #[cfg(not(feature = "kafka"))]
+            SinkConfig::Kafka(_) => unreachable!("Settings::sink refuses it in this build"),
         };
         pipeline::run(
             &runtime,
