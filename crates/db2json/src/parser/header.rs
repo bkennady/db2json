@@ -69,6 +69,8 @@ pub struct Header {
     pub len: usize,
     pub kind: RecordType,
     pub tid: Tid,
+    /// The LSO of the record a compensation record undoes. IBM calls it an LSN.
+    pub compensates: Option<u64>,
     /// No commit or abort record will follow for this record's changes.
     pub singular: bool,
     /// Offset of the record body.
@@ -96,10 +98,15 @@ impl Header {
                 "record length {len} is below {body}"
             )));
         }
+        let compensates = match body {
+            PROPAGATABLE_COMPENSATION_LEN => Some(cursor::u64(buf, 56)?),
+            _ => None,
+        };
         Ok(Self {
             len,
             kind,
             tid: Tid(tid),
+            compensates,
             singular: flags & FLAG_SINGULAR != 0,
             body,
         })

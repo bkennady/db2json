@@ -39,7 +39,7 @@ REPLAY = ROOT / "target/debug/db2json"
 READER = "db2json:matrix"
 REPO = "icr.io/db2_community/db2"
 PASSWORD = "Password123!"  # of a container without published ports
-ALL_GAPS = "load,not_logged,capture_disabled,dictionary,unknown_record"
+ALL_GAPS = "load,not_logged,capture_disabled,dictionary,unknown_record,unmatched_undo"
 MARKS = "MATRIX_MARK"
 # Filled in by Db2 from the clock.
 CLOCK_COLUMNS = {"SYS_START", "SYS_END", "TX_START"}
@@ -52,6 +52,8 @@ class Case:
     database: str = "TESTDB"
     live: bool = True
     live_gaps: str = ""
+    # Bytes a transaction may hold in memory during the live run; empty for the default.
+    spill_threshold: str = ""
     # Dropped and created again. 12.1 gives the new table the old one's ID, so replay stops
     # at the old rows; 11.5 gives it another, so replay skips them as a dropped table's.
     # Their own replays are therefore not compared on 11.5. The live runs are.
@@ -65,6 +67,8 @@ CASES = [
     Case("alter", "db2-12.1-alter", recreated=("DB2INST1.A_RECREATE", "DB2INST1.A_SAMESHAPE")),
     Case("history", "db2-12.1-history", recreated=("DB2INST1.H_SAME",)),
     Case("wal2json", "db2-12.1-wal2json"),
+    Case("types", "db2-12.1-types"),
+    Case("savepoint", "db2-12.1-savepoint", spill_threshold="4096"),
     Case("gaps", "db2-12.1-gaps", live_gaps=ALL_GAPS),
     # These two are about reading behind the log, which the capture does.
     Case("dictionary", "db2-12.1-dictionary", live=False),
@@ -316,6 +320,7 @@ def run_case(db2, case, bless):
             "START_FROM": "current",
             "CHECKPOINT_PATH": "/tmp/checkpoint.json",
             "IGNORE_GAPS": case.live_gaps,
+            **({"SPILL_THRESHOLD_BYTES": case.spill_threshold} if case.spill_threshold else {}),
         },
         "--detach",
     ).stdout.strip()
@@ -455,13 +460,18 @@ def run_version(version, digest, index, args):
             run("docker", "image", "rm", db2.image, check=False)
 
 
-def main():
+def versions():
+    """Each version that can be tested, with its image's digest."""
     lines = (ROOT / "docker/db2-versions.txt").read_text().splitlines()
-    versions = dict(line.split() for line in lines if line and not line.startswith("#"))
+    return dict(line.split() for line in lines if line and not line.startswith("#"))
+
+
+def main():
+    known = versions()
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("versions", nargs="*", help=", ".join(versions))
+    parser.add_argument("versions", nargs="*", help=", ".join(known))
     parser.add_argument("--all", action="store_true", help="every version")
     parser.add_argument("--case", action="append", choices=[c.name for c in CASES])
     parser.add_argument(
@@ -478,15 +488,15 @@ def main():
         help="rewrite live.jsonl, and save the capture of a new fixture; check both by hand",
     )
     args = parser.parse_args()
-    chosen = list(versions) if args.all else args.versions
-    if not chosen or set(chosen) - set(versions):
-        parser.error(f"name a version, or --all: {', '.join(versions)}")
+    chosen = list(known) if args.all else args.versions
+    if not chosen or set(chosen) - set(known):
+        parser.error(f"name a version, or --all: {', '.join(known)}")
     os.chdir(ROOT)
 
     if not report("-", "build", build):
         return 1
     with ThreadPoolExecutor(args.jobs) as pool:
-        results = pool.map(lambda v: run_version(v, versions[v], list(versions).index(v), args), chosen)
+        results = pool.map(lambda v: run_version(v, known[v], list(known).index(v), args), chosen)
     return 0 if all(list(results)) else 1
 
 

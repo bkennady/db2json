@@ -503,7 +503,9 @@ impl History {
             // Reported when the record is read for its changes.
             let Ok(record) = record else { break };
             match record.body {
+                // An undo that matches no change is a gap in its table.
                 Body::Rows { table, .. }
+                | Body::Undo { table, .. }
                 | Body::Truncate { table, .. }
                 | Body::Gap { table, .. } => {
                     needed = true;
@@ -516,7 +518,7 @@ impl History {
                     scan |= record.lri >= self.scanned
                         && !self.tables.get(&table).is_some_and(|t| t.knows(record.lri));
                 }
-                Body::Commit { .. } | Body::Abort | Body::Undo { .. } | Body::Ignored => {}
+                Body::Commit { .. } | Body::Abort | Body::Ignored => {}
             }
         }
         // Other activity in the database moves the log on without a row to decode.

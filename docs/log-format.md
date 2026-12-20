@@ -106,6 +106,13 @@ logged as records of at most 32,840 bytes (type `0x52`). The same records came b
 
 The header is 40 bytes, 56 for a compensation record, and 64 for a propagatable one.
 
+**Observed** on Db2 12.1 and 11.5: the 8 bytes at offset 56 of a propagatable compensation
+record hold the **LSO** of the record it undoes, the same number as at offset 40 of that record's
+filter prefix. IBM calls the field an LSN. The record named is always an earlier one of the same transaction
+and table, with the same RID and the matching function (`savepoint::every_captured_undo_names_the_record_it_undoes`).
+Every compensation record captured with the filter on is propagatable. An LSO says where a
+record is in its stream, but db2ReadLog cannot start from one.
+
 | Type | Meaning here |
 |---|---|
 | `0x84`, `0x85`, `0x86`, `0x87` | Commit |
@@ -137,7 +144,8 @@ Component 1 is DMS, for row changes. Component 4 is DOM, for whole objects.
 | 163 | Update | 12 | 20, then a second 20-byte header and the new row |
 | 167 | Insert multiple | 20 | 28, repeating |
 | 110, 111, 112 | Undo insert, delete, update | 12 | |
-| 131, 166, 168 | Undo for 165, 164, 167 | 12 (168: from 20) | |
+| 131, 166 | Undo for 165, 164. **Observed** on MDC tables (`savepoint::the_capture_undoes_every_kind_of_change_in_every_kind_of_table`) | 12 | |
+| 168 | Undo for 167 | from 20 | |
 | 102, 169, 113, 122 | Add, drop, alter column; rename | | |
 | 171 | New version of the row layout; ignored | | |
 | 124 | Alter table attributes | | |
@@ -145,10 +153,10 @@ Component 1 is DMS, for row changes. Component 4 is DOM, for whole objects.
 Any other DMS function, in a normal or a compensation record, is a gap of kind
 `unknown_record` in its table, and a warning names the function. That includes functions IBM
 documents but no capture has shown in a normal record, such as 137 (update partition state)
-and 211 (start of out-of-row data), and 108, 172 and 212 in compensation records. In compensation
+and 211 (start of out-of-row data), and 108 and 172 in compensation records. In compensation
 records, 104, 115, 119, 123 and 170 (undo add, alter and drop column, and rename) mark the table
 altered. **Observed** in every capture: normal records
-carry only 102, 113, 122, 124, 161–165, 169 and 171, and compensation records only 110–112
+carry only 102, 113, 122, 124, 161–165, 169 and 171, and compensation records only 110–112, 131, 166 and 212
 (`replay::every_captured_data_manager_record_is_one_we_know`). `RENAME TABLE` writes a 122
 for the table (`replay::a_rename_is_logged_and_marks_the_table_altered`); the new name is not
 in it, so db2json reads it from the catalog again (`e2e_cdc::sql_to_json`). **Observed:** 171 is the last record of an `ALTER` that changes how rows are laid out, after its 113 or
@@ -157,7 +165,10 @@ in it, so db2json reads it from the catalog again (`e2e_cdc::sql_to_json`). **Ob
 with the filter off (`replay::db2_11_5_shows_the_row_layout_version_that_12_1_hides`). It says nothing the record
 before it did not, so it is ignored (`replay::a_row_layout_version_never_stands_alone`).
 Functions 137 and 211 do appear,
-but only in type `0x0055` records, which are ignored.
+but only in type `0x0055` records, which are ignored. **Observed:** compensation function 212 undoes a
+211. It names the 211 in its header, and the body of each is the function and the table, with no
+row: the row that owns the data is undone by a record of its own. So 212 is ignored too
+(`savepoint::changes_to_lobs_stored_outside_the_row_are_undone`).
 
 DOM functions used are 4 (drop), 11 (truncate), 12 (not logged initially) and 101 (create).
 **Observed** on Db2 12.1.6: after `TRUNCATE TABLE ... IMMEDIATE` and `ROLLBACK` the table is empty. The log has

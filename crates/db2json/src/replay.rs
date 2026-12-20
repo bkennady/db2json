@@ -38,20 +38,19 @@ pub struct SavedTable {
 }
 
 /// The tables whose definitions a capture of `log` must include: every table with
-/// a change, a truncate or a gap. Without a gap's table, replay could not tell
-/// whether it is one we emit, and would skip it.
+/// a change, a truncate, an undo or a gap. Without a gap's table, replay could not
+/// tell whether it is one we emit, and would skip it. An undo may turn out a gap.
 pub fn tables_to_save(log: &[u8]) -> anyhow::Result<BTreeSet<TableId>> {
     let mut ids = BTreeSet::new();
     for record in parser::records(log) {
         match record.context("parsing the captured log")?.body {
-            Body::Rows { table, .. } | Body::Truncate { table, .. } | Body::Gap { table, .. } => {
+            Body::Rows { table, .. }
+            | Body::Undo { table, .. }
+            | Body::Truncate { table, .. }
+            | Body::Gap { table, .. } => {
                 ids.insert(table);
             }
-            Body::Commit { .. }
-            | Body::Abort
-            | Body::Undo { .. }
-            | Body::TableAltered(..)
-            | Body::Ignored => {}
+            Body::Commit { .. } | Body::Abort | Body::TableAltered(..) | Body::Ignored => {}
         }
     }
     Ok(ids)
@@ -63,6 +62,7 @@ pub fn replay(
     filter: TableFilter,
     on_error: OnDecodeError,
     ignore_gaps: IgnoredGaps,
+    spill: SpillConfig,
     emit: &mut dyn FnMut(ChangeEvent) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let read = |name| {
@@ -90,7 +90,7 @@ pub fn replay(
         topology,
     };
     let mut order = LogOrder::new(topology);
-    let mut transactions = TxBuffer::new(SpillConfig::default());
+    let mut transactions = TxBuffer::new(spill);
     for record in parser::records(&log) {
         let record = record.context("parsing the saved log")?;
         order.check(&record)?;

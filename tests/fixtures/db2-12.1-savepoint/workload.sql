@@ -1,0 +1,148 @@
+-- Produces log.bin: savepoints rolled back on every kind of table whose changes Db2 logs
+-- or stores in a way of its own. setup.sql runs before the capture starts.
+-- Each table goes through the same steps: rows committed first, then a transaction with a
+-- change that stays, a savepoint, changes of every kind that are undone, and a change that
+-- follows. Every value that must not come out says 'gone' or has an ID from 900.
+-- tests/savepoint.rs checks the events, and that the capture holds what it is meant to.
+-- Statements end with @ and autocommit is on until it is switched off below.
+
+CREATE TABLE S_MDC (ID INT NOT NULL, R INT NOT NULL, V VARCHAR(10)) ORGANIZE BY DIMENSIONS (R) DATA CAPTURE CHANGES@
+CREATE TABLE S_PART (ID INT NOT NULL, R INT NOT NULL, V VARCHAR(10)) PARTITION BY RANGE (R) (STARTING 0 ENDING 29 EVERY 10) DATA CAPTURE CHANGES@
+CREATE TABLE S_PARTMDC (ID INT NOT NULL, R INT NOT NULL, M INT NOT NULL) PARTITION BY RANGE (R) (STARTING 0 ENDING 19 EVERY 10) ORGANIZE BY DIMENSIONS (M) DATA CAPTURE CHANGES@
+CREATE TABLE S_VALUECOMP (ID INT NOT NULL, A VARCHAR(3500), B DECIMAL(7,2), C CHAR(4) COMPRESS SYSTEM DEFAULT) VALUE COMPRESSION DATA CAPTURE CHANGES@
+CREATE TABLE S_EXTENDED (ID INT NOT NULL, A VARCHAR(3000), B VARCHAR(3000), C VARCHAR(3000)) IN USERSPACE1 DATA CAPTURE CHANGES@
+CREATE TABLE S_SPILL (ID INT NOT NULL PRIMARY KEY, V VARCHAR(100)) DATA CAPTURE CHANGES@
+CREATE TABLE S_LOB (ID INT NOT NULL, C CLOB(1M) INLINE LENGTH 200, N INT) DATA CAPTURE CHANGES@
+CREATE TABLE S_PLAIN (ID INT NOT NULL, V VARCHAR(10)) DATA CAPTURE CHANGES@
+UPDATE COMMAND OPTIONS USING C OFF@
+COMMIT@
+
+-- Multidimensional clustering. A cell's first row goes to an empty page, and its last one
+-- leaves an empty page behind: both are logged by functions of their own.
+INSERT INTO S_MDC VALUES (1, 1, 'one'), (2, 1, 'two'), (3, 2, 'three')@
+COMMIT@
+INSERT INTO S_MDC VALUES (4, 3, 'kept')@
+SAVEPOINT SP ON ROLLBACK RETAIN CURSORS@
+INSERT INTO S_MDC VALUES (900, 1, 'gone'), (901, 50, 'gone'), (902, 50, 'gone')@
+UPDATE S_MDC SET V = 'gone' WHERE ID = 1@
+UPDATE S_MDC SET R = 51 WHERE ID = 2@
+DELETE FROM S_MDC WHERE ID = 3@
+ROLLBACK TO SAVEPOINT SP@
+UPDATE S_MDC SET V = 'after' WHERE ID < 4@
+DELETE FROM S_MDC WHERE ID = 3@
+COMMIT@
+
+-- Range partitions: each is an object with a table ID of its own.
+INSERT INTO S_PART VALUES (1, 1, 'one'), (2, 11, 'two'), (3, 21, 'three')@
+COMMIT@
+INSERT INTO S_PART VALUES (4, 12, 'kept')@
+SAVEPOINT SP ON ROLLBACK RETAIN CURSORS@
+INSERT INTO S_PART VALUES (900, 2, 'gone'), (901, 13, 'gone'), (902, 22, 'gone')@
+UPDATE S_PART SET R = 23, V = 'gone' WHERE ID = 1@
+UPDATE S_PART SET V = 'gone' WHERE ID = 2@
+DELETE FROM S_PART WHERE ID = 3@
+ROLLBACK TO SAVEPOINT SP@
+UPDATE S_PART SET R = R + 1, V = 'after' WHERE ID < 4@
+COMMIT@
+INSERT INTO S_PARTMDC VALUES (1, 1, 1), (2, 11, 1)@
+SAVEPOINT SP ON ROLLBACK RETAIN CURSORS@
+INSERT INTO S_PARTMDC VALUES (900, 2, 50), (901, 12, 50)@
+UPDATE S_PARTMDC SET R = 13, M = 51 WHERE ID = 1@
+DELETE FROM S_PARTMDC WHERE ID = 2@
+ROLLBACK TO SAVEPOINT SP@
+UPDATE S_PARTMDC SET M = 2@
+COMMIT@
+
+-- Both compressed formats, each with a row that grows until it moves to another page.
+INSERT INTO S_VALUECOMP VALUES (1, 'one', 1.50, 'wxyz'), (2, NULL, NULL, NULL), (3, REPEAT('x', 1700), 0, ''), (4, REPEAT('y', 1700), 0, '')@
+COMMIT@
+INSERT INTO S_VALUECOMP VALUES (5, 'kept', 5, 'kept')@
+SAVEPOINT SP ON ROLLBACK RETAIN CURSORS@
+INSERT INTO S_VALUECOMP VALUES (900, 'gone', NULL, NULL)@
+UPDATE S_VALUECOMP SET A = REPEAT('g', 3400) WHERE ID = 1@
+UPDATE S_VALUECOMP SET A = REPEAT('h', 3300), B = NULL WHERE ID = 1@
+UPDATE S_VALUECOMP SET A = 'gone', B = -1, C = 'gone' WHERE ID = 2@
+DELETE FROM S_VALUECOMP WHERE ID IN (1, 3)@
+ROLLBACK TO SAVEPOINT SP@
+UPDATE S_VALUECOMP SET B = 9.99 WHERE ID < 3@
+DELETE FROM S_VALUECOMP WHERE ID = 2@
+COMMIT@
+INSERT INTO S_ROWCOMP VALUES (200001, 'repeated text value for compression 1', 'another padded constant', 12.34), (200002, 'repeated text value for compression 2', 'another padded constant', 12.34)@
+COMMIT@
+INSERT INTO S_ROWCOMP VALUES (200003, 'repeated text value for compression 3', 'another padded constant', NULL)@
+SAVEPOINT SP ON ROLLBACK RETAIN CURSORS@
+INSERT INTO S_ROWCOMP VALUES (200900, 'repeated text value for compression 9', 'another padded constant', 12.34)@
+UPDATE S_ROWCOMP SET D = -1 WHERE ID = 200001@
+-- Hex digits of hashes do not compress, so these rows do not fit where they were.
+UPDATE S_ROWCOMP SET A = (SELECT LISTAGG(CAST(HEX(HASH('gone' || ID, 3)) AS VARCHAR(128))) WITHIN GROUP (ORDER BY ID) FROM S_ROWCOMP WHERE ID <= 24) WHERE ID IN (1, 2, 200001)@
+DELETE FROM S_ROWCOMP WHERE ID IN (1, 200002)@
+ROLLBACK TO SAVEPOINT SP@
+UPDATE S_ROWCOMP SET D = 1.00 WHERE ID IN (1, 200001)@
+DELETE FROM S_ROWCOMP WHERE ID = 200002@
+COMMIT@
+
+-- Rows larger than their page, partly stored elsewhere.
+INSERT INTO S_EXTENDED VALUES (1, REPEAT('a', 3000), REPEAT('b', 3000), REPEAT('c', 3000)), (2, 'small', 'row', 'here')@
+COMMIT@
+INSERT INTO S_EXTENDED VALUES (3, 'kept', 'kept', REPEAT('k', 3000))@
+SAVEPOINT SP ON ROLLBACK RETAIN CURSORS@
+INSERT INTO S_EXTENDED VALUES (900, REPEAT('g', 3000), REPEAT('g', 3000), REPEAT('g', 3000))@
+UPDATE S_EXTENDED SET C = 'gone' WHERE ID = 1@
+UPDATE S_EXTENDED SET A = REPEAT('g', 3000), B = REPEAT('g', 3000) WHERE ID = 2@
+DELETE FROM S_EXTENDED@
+ROLLBACK TO SAVEPOINT SP@
+UPDATE S_EXTENDED SET A = 'after' WHERE ID = 2@
+DELETE FROM S_EXTENDED WHERE ID = 1@
+COMMIT@
+
+-- LOBs stored outside the row, which Db2 undoes with a record of their own.
+INSERT INTO S_LOB VALUES (1, REPEAT(CLOB('a'), 5000), 1), (2, 'inline', 1)@
+COMMIT@
+INSERT INTO S_LOB VALUES (3, REPEAT(CLOB('k'), 5000), 1)@
+SAVEPOINT SP ON ROLLBACK RETAIN CURSORS@
+INSERT INTO S_LOB VALUES (900, REPEAT(CLOB('g'), 5000), 1), (901, 'gone', 1)@
+UPDATE S_LOB SET C = 'gone' WHERE ID = 1@
+UPDATE S_LOB SET C = REPEAT(CLOB('g'), 5000) WHERE ID = 2@
+DELETE FROM S_LOB WHERE ID = 3@
+ROLLBACK TO SAVEPOINT SP@
+UPDATE S_LOB SET N = 2@
+COMMIT@
+
+-- Large enough to go to disk many times over at the threshold scripts/matrix.py sets. The
+-- changes undone reach back over several writes, and some of the space they leave is used
+-- again. S_PLAIN's rows lie between, and stay.
+INSERT INTO S_SPILL WITH G (N) AS (VALUES 1 UNION ALL SELECT N + 1 FROM G WHERE N < 60) SELECT N, REPEAT('k', 50) FROM G@
+INSERT INTO S_PLAIN VALUES (1, 'before')@
+SAVEPOINT SP ON ROLLBACK RETAIN CURSORS@
+UPDATE S_SPILL SET V = 'gone' WHERE ID <= 30@
+INSERT INTO S_SPILL WITH G (N) AS (VALUES 901 UNION ALL SELECT N + 1 FROM G WHERE N < 960) SELECT N, REPEAT('g', 50) FROM G@
+DELETE FROM S_SPILL WHERE ID BETWEEN 20 AND 50@
+INSERT INTO S_PLAIN VALUES (900, 'gone')@
+ROLLBACK TO SAVEPOINT SP@
+INSERT INTO S_PLAIN VALUES (2, 'after')@
+UPDATE S_SPILL SET V = 'after' WHERE ID IN (1, 25, 60)@
+DELETE FROM S_SPILL WHERE ID = 30@
+INSERT INTO S_SPILL VALUES (61, 'after')@
+COMMIT@
+
+-- Several tables in one savepoint, with another inside it.
+INSERT INTO S_MDC VALUES (10, 1, 'kept')@
+SAVEPOINT SP1 ON ROLLBACK RETAIN CURSORS@
+INSERT INTO S_PART VALUES (910, 5, 'gone')@
+UPDATE S_VALUECOMP SET A = 'gone' WHERE ID = 4@
+SAVEPOINT SP2 ON ROLLBACK RETAIN CURSORS@
+DELETE FROM S_ROWCOMP WHERE ID = 2@
+DELETE FROM S_EXTENDED@
+ROLLBACK TO SAVEPOINT SP2@
+INSERT INTO S_MDC VALUES (911, 52, 'gone')@
+ROLLBACK TO SAVEPOINT SP1@
+INSERT INTO S_PART VALUES (10, 15, 'kept')@
+DELETE FROM S_ROWCOMP WHERE ID = 2@
+COMMIT@
+-- Savepoints rolled back in a transaction that then rolls back altogether.
+INSERT INTO S_MDC VALUES (920, 53, 'gone')@
+SAVEPOINT SP ON ROLLBACK RETAIN CURSORS@
+DELETE FROM S_PART@
+ROLLBACK TO SAVEPOINT SP@
+UPDATE S_VALUECOMP SET B = -1@
+ROLLBACK@

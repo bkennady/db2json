@@ -147,6 +147,7 @@ tables outside `TABLES`, and in transactions that roll back, are ignored.
 | `capture_disabled` | `ALTER TABLE ... DATA CAPTURE NONE` | every later change, until `DATA CAPTURE CHANGES` |
 | `dictionary` | `REORG ... RESETDICTIONARY` on a `COMPRESS YES` table, twice or more while db2json is behind | each change compressed with a dictionary Db2 no longer keeps |
 | `unknown_record` | a data manager log record db2json has never seen, such as attaching a range partition | whatever that record changed; a warning names its function code. Please report it |
+| `unmatched_undo` | part of a transaction was rolled back, and db2json did not find a change that was undone. Never seen from a real Db2 | nothing, but a row that was rolled back may be among the events. Please report it |
 
 `INGEST` and `IMPORT` log every row, so loading a captured table with either of them instead of
 `LOAD` leaves no gap.
@@ -161,7 +162,7 @@ to `IGNORE_GAPS` and restart. With the compose file in
 | `load:APP.STAGING` | every `LOAD` into one table |
 | `not_logged:APP.*` | `NOT LOGGED INITIALLY` on any table in a schema |
 | `dictionary:APP.ORDERS` | every unreadable compressed change in one table, as given in the error |
-| `load,not_logged,capture_disabled,dictionary,unknown_record` | everything: warn and continue |
+| `load,not_logged,capture_disabled,dictionary,unknown_record,unmatched_undo` | everything: warn and continue |
 
 In TOML: `ignore_gaps = ["load:APP.STAGING", "capture_disabled"]`. Every gap a rule allows is
 still logged as a warning. A table created `NOT LOGGED INITIALLY` counts as a gap even if
@@ -178,7 +179,8 @@ row it was. Only the 12.1 capture shows this case.
 ## Limitations
 
 - **Versions:** tested on Db2 12.1, and on captured logs from 11.5.9. Requires 11.5.8 or later.
-- **Untested:** column-organized tables.
+- **Column-organized tables** cannot be captured: Db2 refuses `DATA CAPTURE CHANGES` on them
+  (SQL0270N, reason 134; tried on 12.1.6). db2json refuses to start if `TABLES` lets one through.
 - **pureScale: experimental, never run on a cluster.** db2json refuses a pureScale database
   unless `ALLOW_PURESCALE=true`. `db2ReadLog` merges the members' logs itself. db2json
   keys transactions by member and stops if the merged log breaks what the checkpoint
@@ -191,7 +193,9 @@ row it was. Only the 12.1 capture shows this case.
 - **Never captured:** changes made by `LOAD`, under `NOT LOGGED INITIALLY`, or with
   `DATA CAPTURE NONE`. db2json stops when it meets one; see [Data gaps](#data-gaps). Only
   `LOAD ... INSERT` has been captured so far; other `LOAD` modes may log differently.
-- **First start:** transactions already open are delivered without their earlier changes.
+- **First start:** transactions already open are delivered without their earlier changes. If one
+  then undoes such a change with `ROLLBACK TO SAVEPOINT`, there is nothing to cancel and db2json
+  carries on.
 - **Moves between partitions or MDC cells** arrive as `DELETE` plus `INSERT`.
 - **Rows Db2 writes for a statement**, by a trigger, an `ON DELETE` cascade, system-period
   history or `REFRESH TABLE`, arrive as ordinary events in that statement's transaction. They
@@ -235,7 +239,14 @@ cargo test                                # offline, no IBM software needed
 cargo test --test e2e_cdc -- --ignored    # end to end, needs Docker
 scripts/check-db2.sh                      # clippy with the `db2` feature
 scripts/matrix.py 11.5.9.0 12.1.6.0       # every workload against these Db2 versions
+scripts/random_workload.py 12.1.6.0       # random SQL, checked against Db2's own data
+scripts/large_transaction.py 12.1.6.0     # 100,000 rows, with 128 MB of memory
 ```
+
+`scripts/random_workload.py` changes tables of every storage format and type from several sessions
+at once, kills and restarts db2json meanwhile, and checks that the tables built from the events are
+what Db2 exports. It keeps a capture of the log in `target/random/`, and `--recheck` repeats the
+checks on it without Db2.
 
 `scripts/matrix.py` starts a throwaway Db2 of each version, runs the workloads in
 `tests/fixtures/` while db2json reads the log, and compares the events with the checked-in ones.

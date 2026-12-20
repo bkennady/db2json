@@ -15,6 +15,7 @@ use db2json::event::{ChangeEvent, to_ndjson};
 use db2json::gaps::IgnoredGaps;
 use db2json::parser::{self, Body};
 use db2json::replay::{SavedCatalog, replay};
+use db2json::tx_buffer::SpillConfig;
 use serde_json::{Value, json};
 
 const QUOTED_SCHEMA: &str = r#"w2j "schema"#;
@@ -32,6 +33,7 @@ fn events_matching(patterns: &[&str]) -> Vec<ChangeEvent> {
         TableFilter::parse(patterns).unwrap(),
         OnDecodeError::Halt,
         IgnoredGaps::default(),
+        SpillConfig::default(),
         &mut |event| {
             events.push(event);
             Ok(())
@@ -438,7 +440,9 @@ fn the_savepoint_capture_moves_rows_between_pages_before_undoing_them() {
         .id;
     let undone: usize = parser::records(&log)
         .map(|r| match r.unwrap().body {
-            Body::Undo { table: t, undone } if t == table => undone.len(),
+            Body::Undo {
+                table: t, undone, ..
+            } if t == table => undone.len(),
             _ => 0,
         })
         .sum();

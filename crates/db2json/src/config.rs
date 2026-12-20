@@ -46,7 +46,7 @@ pub struct Settings {
     pub on_decode_error: Option<OnDecodeError>,
     /// Changes missing from the log to carry on past instead of stopping, comma
     /// separated: KIND[:SCHEMA.TABLE][@PART1:PART2], where KIND is load,
-    /// not_logged, capture_disabled, dictionary or unknown_record
+    /// not_logged, capture_disabled, dictionary, unknown_record or unmatched_undo
     #[arg(long, global = true, env = "IGNORE_GAPS", value_delimiter = ',')]
     pub ignore_gaps: Option<Vec<String>>,
     #[arg(long, global = true, env = "CHECKPOINT_PATH")]
@@ -173,15 +173,19 @@ impl Settings {
     pub fn pipeline(&self) -> anyhow::Result<pipeline::Options> {
         let batch_size = self.batch_size.unwrap_or(500);
         ensure!(batch_size > 0, "batch_size must be at least 1");
-        let defaults = SpillConfig::default();
         Ok(pipeline::Options {
             poll_interval: Duration::from_millis(self.poll_interval_ms.unwrap_or(200)),
             batch_size,
-            spill: SpillConfig {
-                threshold: self.spill_threshold_bytes.unwrap_or(defaults.threshold),
-                dir: self.spill_dir.clone().unwrap_or(defaults.dir),
-            },
+            spill: self.spill(),
         })
+    }
+
+    pub fn spill(&self) -> SpillConfig {
+        let defaults = SpillConfig::default();
+        SpillConfig {
+            threshold: self.spill_threshold_bytes.unwrap_or(defaults.threshold),
+            dir: self.spill_dir.clone().unwrap_or(defaults.dir),
+        }
     }
 }
 

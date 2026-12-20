@@ -290,7 +290,7 @@ impl Decoder {
         let mut tx_seq = 0;
 
         for op in tx.into_ops() {
-            let Entry { lri, table, op } = op?;
+            let Entry { lri, table, op, .. } = op?;
             // The history already has the change.
             if matches!(op, Op::TableAltered) {
                 continue;

@@ -8,6 +8,7 @@ use db2json::event::{ChangeEvent, Operation};
 use db2json::gaps::{DataGap, GapKind, IgnoredGaps};
 use db2json::lri::Lri;
 use db2json::replay::replay;
+use db2json::tx_buffer::SpillConfig;
 use serde_json::{Value, json};
 
 fn events(table: &str) -> Vec<ChangeEvent> {
@@ -49,10 +50,17 @@ fn replay_with(
     let filter = TableFilter::parse(&names).unwrap();
     let gaps = IgnoredGaps::parse(ignore).unwrap();
     let mut out = Vec::new();
-    let result = replay(&dir, filter, on_error, gaps, &mut |event| {
-        out.push(event);
-        Ok(())
-    });
+    let result = replay(
+        &dir,
+        filter,
+        on_error,
+        gaps,
+        SpillConfig::default(),
+        &mut |event| {
+            out.push(event);
+            Ok(())
+        },
+    );
     (out, result)
 }
 
@@ -512,18 +520,25 @@ fn content(fixture: &str) -> Vec<Value> {
     let filter = TableFilter::parse(&["DB2INST1.*".to_string()]).unwrap();
     let gaps = IgnoredGaps::parse(&["capture_disabled:DB2INST1.F_CAPTURE"]).unwrap();
     let mut out = Vec::new();
-    replay(&dir, filter, OnDecodeError::Halt, gaps, &mut |e| {
-        let m = &e.metadata;
-        out.push(json!([
-            m.table,
-            m.operation,
-            m.tx_seq,
-            m.unavailable_columns,
-            e.before,
-            e.after
-        ]));
-        Ok(())
-    })
+    replay(
+        &dir,
+        filter,
+        OnDecodeError::Halt,
+        gaps,
+        SpillConfig::default(),
+        &mut |e| {
+            let m = &e.metadata;
+            out.push(json!([
+                m.table,
+                m.operation,
+                m.tx_seq,
+                m.unavailable_columns,
+                e.before,
+                e.after
+            ]));
+            Ok(())
+        },
+    )
     .unwrap();
     out
 }
@@ -822,6 +837,7 @@ fn an_unreadable_row_in_a_table_that_still_exists_is_a_gap() {
         filter,
         OnDecodeError::Halt,
         IgnoredGaps::default(),
+        SpillConfig::default(),
         &mut |_| Ok(()),
     )
     .unwrap_err();
@@ -969,6 +985,7 @@ fn quoted_names_keep_their_case() {
             TableFilter::parse(&[pattern]).unwrap(),
             OnDecodeError::Halt,
             IgnoredGaps::default(),
+            SpillConfig::default(),
             &mut |event| {
                 out.push(event);
                 Ok(())
