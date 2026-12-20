@@ -424,7 +424,7 @@ impl History {
                 Body::TableAltered(table, alteration) => Change::Altered(table, alteration),
                 Body::Rows { .. }
                 | Body::Undo { .. }
-                | Body::Truncate(_)
+                | Body::Truncate { .. }
                 | Body::Gap { .. }
                 | Body::Ignored => continue,
             };
@@ -503,7 +503,9 @@ impl History {
             // Reported when the record is read for its changes.
             let Ok(record) = record else { break };
             match record.body {
-                Body::Rows { table, .. } | Body::Truncate(table) | Body::Gap { table, .. } => {
+                Body::Rows { table, .. }
+                | Body::Truncate { table, .. }
+                | Body::Gap { table, .. } => {
                     needed = true;
                     if !self.tables.contains_key(&table) {
                         wanted.insert(table);

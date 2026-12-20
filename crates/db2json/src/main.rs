@@ -229,6 +229,7 @@ mod live {
         };
         tracing::info!(
             version = env!("CARGO_PKG_VERSION"),
+            server = client.server_version()?,
             database = client.database(),
             from = %start.restart,
             "reading the log"

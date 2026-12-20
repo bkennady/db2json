@@ -1,0 +1,42 @@
+# Every workload, and the end-to-end tests, against each Db2 version in
+# docker/db2-versions.txt. Takes a Db2 server per version, so not on every push.
+name: db2-matrix
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  versions:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.read.outputs.list }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: read
+        run: echo "list=$(grep -v '^#' docker/db2-versions.txt | cut -d' ' -f1 | jq -Rsc 'split("\n")[:-1]')" >> "$GITHUB_OUTPUT"
+
+  matrix:
+    needs: versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.versions.outputs.list) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Two Db2 images do not fit beside what the runner comes with.
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: scripts/matrix.py ${{ matrix.version }} --e2e
+      # Workloads are synthetic, so captures of them hold nobody's data.
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: matrix-${{ matrix.version }}
+          path: target/matrix

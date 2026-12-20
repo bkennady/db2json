@@ -44,7 +44,7 @@ pub fn tables_to_save(log: &[u8]) -> anyhow::Result<BTreeSet<TableId>> {
     let mut ids = BTreeSet::new();
     for record in parser::records(log) {
         match record.context("parsing the captured log")?.body {
-            Body::Rows { table, .. } | Body::Truncate(table) | Body::Gap { table, .. } => {
+            Body::Rows { table, .. } | Body::Truncate { table, .. } | Body::Gap { table, .. } => {
                 ids.insert(table);
             }
             Body::Commit { .. }
@@ -119,7 +119,12 @@ mod tests {
         let log = [
             record(0x4E, 1, 10, &dms(162, 1, &insert)),
             record(0x4E, 1, 11, &[4, 12, 2, 0, 5, 0, 2, 0, 5, 0, 0, 0]),
-            record(0x4E, 1, 12, &[4, 11, 2, 0, 6, 0, 2, 0, 6, 0, 0, 0]),
+            record(
+                0x4E,
+                1,
+                12,
+                &[4, 11, 2, 0, 6, 0, 2, 0, 6, 0, 0, 0, 1, 0, 0, 0],
+            ),
             record(0x84, 1, 13, &[1, 0, 0, 0, 0, 0, 0, 0]),
         ]
         .concat();

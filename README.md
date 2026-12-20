@@ -4,7 +4,7 @@ Change data capture for IBM Db2 LUW. Reads the transaction log through IBM's `db
 API and emits each committed row change as one line of JSON, to stdout or an HTTP endpoint.
 
 ```json
-{"metadata":{"source":"db2json","database":"TESTDB","schema":"DB2INST1","table":"ORDERS","operation":"UPDATE","tx_id":"00000000000004A2","tx_seq":0,"lri":{"type":1,"part1":412,"part2":8910421},"commit_ts":"2026-12-15T19:22:04Z","commit_lri":{"type":1,"part1":412,"part2":8910433},"source_version":"1.0.0"},"before":{"ORDER_ID":1001,"STATUS":"PENDING","AMOUNT":"149.50"},"after":{"ORDER_ID":1001,"STATUS":"SHIPPED","AMOUNT":"149.50"}}
+{"metadata":{"source":"db2json","database":"TESTDB","schema":"DB2INST1","table":"ORDERS","operation":"UPDATE","tx_id":"00000000000004A2","tx_seq":0,"lri":{"type":1,"part1":412,"part2":8910421},"commit_ts":"2026-12-15T19:22:04Z","commit_lri":{"type":1,"part1":412,"part2":8910433},"source_version":"0.1.0"},"before":{"ORDER_ID":1001,"STATUS":"PENDING","AMOUNT":"149.50"},"after":{"ORDER_ID":1001,"STATUS":"SHIPPED","AMOUNT":"149.50"}}
 ```
 
 ## Quick start
@@ -35,12 +35,12 @@ For development only: the `db2` container is privileged and has a default passwo
 ### Run
 
 ```sh
-docker build -f docker/Dockerfile.db2json -t db2json:1.0.0 .
+docker build -f docker/Dockerfile.db2json -t db2json:0.1.0 .
 
 docker run --restart unless-stopped -v db2json_state:/var/lib/db2json \
   -e DB2_DSN='DATABASE=MYDB;HOSTNAME=db.example.com;PORT=50000;PROTOCOL=TCPIP;UID=cdc;PWD=...;' \
   -e SINK_MODE=http -e SINK_HTTP_URL=https://example.com/events \
-  db2json:1.0.0
+  db2json:0.1.0
 ```
 
 The volume holds the checkpoint and, beside it, the history of table definitions
@@ -60,7 +60,7 @@ are the variable names in kebab case (`--batch-size`), TOML keys in snake case
 | Variable | Default | Description |
 |---|---|---|
 | `DB2_DSN` | required | Db2 CLI connection string |
-| `TABLES` | all | Comma-separated `SCHEMA.TABLE` or `SCHEMA.*`, case-sensitive |
+| `TABLES` | all | Comma-separated `SCHEMA.TABLE` or `SCHEMA.*`, case-sensitive, names as Db2 stores them, without quotes |
 | `EXCLUDE_TABLES` | none | Same form; never emitted, even if `TABLES` includes them |
 | `START_FROM` | `current` | Without a checkpoint: `current`, `activation` or `PART1:PART2` |
 | `CHECKPOINT_PATH` | `checkpoint.json` | In the image: `/var/lib/db2json/checkpoint.json` |
@@ -196,7 +196,9 @@ row it was. Only the 12.1 capture shows this case.
 - **Rows Db2 writes for a statement**, by a trigger, an `ON DELETE` cascade, system-period
   history or `REFRESH TABLE`, arrive as ordinary events in that statement's transaction. They
   are not marked as such.
-- **`TRUNCATE`** of a partitioned table emits one event per partition.
+- **`TRUNCATE`** of a partitioned table emits one event per partition. Db2 does not undo a
+  `TRUNCATE` when its transaction rolls back, so it is emitted all the same. Its `commit_lri` is then
+  where the transaction rolled back, and its `commit_ts` when the table was truncated.
 - **Schema changes:** each row is decoded with the definition its table had when it was
   written, also after a restart and for a table dropped since. But db2json can only know a
   definition it saw. If a table changes twice while db2json is stopped or far behind, the one in
@@ -232,7 +234,14 @@ checks which tables have `DATA CAPTURE CHANGES`.
 cargo test                                # offline, no IBM software needed
 cargo test --test e2e_cdc -- --ignored    # end to end, needs Docker
 scripts/check-db2.sh                      # clippy with the `db2` feature
+scripts/matrix.py 11.5.9.0 12.1.6.0       # every workload against these Db2 versions
 ```
+
+`scripts/matrix.py` starts a throwaway Db2 of each version, runs the workloads in
+`tests/fixtures/` while db2json reads the log, and compares the events with the checked-in ones.
+It prints one line per case and writes logs and diffs to `target/matrix/`. `--all` runs every
+version in `docker/db2-versions.txt`, `--e2e` adds the end-to-end tests, `--keep --case NAME`
+reruns one case quickly, and `--prune` deletes the images it downloaded, about 5 GB each.
 
 Connecting to Db2 requires the `db2` feature, which needs IBM's headers and `libdb2.so`. None of
 IBM's files are in this repository. There are three ways to get them:

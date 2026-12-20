@@ -110,7 +110,7 @@ The header is 40 bytes, 56 for a compensation record, and 64 for a propagatable 
 |---|---|
 | `0x84`, `0x85`, `0x86`, `0x87` | Commit |
 | `0x8A` | Local pending list. **Observed:** a transaction containing DDL ends with this and has no `0x84`, so it is a commit. |
-| `0x41`, `0x49` | Abort |
+| `0x41`, `0x49` | Abort. It holds no time. |
 | `0x4E` | Normal |
 | `0x43` | Compensation |
 
@@ -139,21 +139,32 @@ Component 1 is DMS, for row changes. Component 4 is DOM, for whole objects.
 | 110, 111, 112 | Undo insert, delete, update | 12 | |
 | 131, 166, 168 | Undo for 165, 164, 167 | 12 (168: from 20) | |
 | 102, 169, 113, 122 | Add, drop, alter column; rename | | |
+| 171 | New version of the row layout; ignored | | |
 | 124 | Alter table attributes | | |
 
 Any other DMS function, in a normal or a compensation record, is a gap of kind
 `unknown_record` in its table, and a warning names the function. That includes functions IBM
-documents but no capture has shown in a normal record, such as 137 (update partition state),
-171 (changing row version) and 211 (start of out-of-row data), and 108, 172 and 212 in
-compensation records. In compensation records, 104, 115, 119, 123 and 170 (undo add, alter and
-drop column, and rename) mark the table altered. **Observed** in every capture: normal records
-carry only 102, 113, 122, 124, 161–165 and 169, and compensation records only 110–112
+documents but no capture has shown in a normal record, such as 137 (update partition state)
+and 211 (start of out-of-row data), and 108, 172 and 212 in compensation records. In compensation
+records, 104, 115, 119, 123 and 170 (undo add, alter and drop column, and rename) mark the table
+altered. **Observed** in every capture: normal records
+carry only 102, 113, 122, 124, 161–165, 169 and 171, and compensation records only 110–112
 (`replay::every_captured_data_manager_record_is_one_we_know`). `RENAME TABLE` writes a 122
 for the table (`replay::a_rename_is_logged_and_marks_the_table_altered`); the new name is not
-in it, so db2json reads it from the catalog again (`e2e_cdc::sql_to_json`). Functions 137 and 211 do appear,
+in it, so db2json reads it from the catalog again (`e2e_cdc::sql_to_json`). **Observed:** 171 is the last record of an `ALTER` that changes how rows are laid out, after its 113 or
+169. It holds the old and new version number and a descriptor for each column, and no row. Db2
+11.5.9 returns it with the filter on; 12.1.6 writes it in the same places but returns it only
+with the filter off (`replay::db2_11_5_shows_the_row_layout_version_that_12_1_hides`). It says nothing the record
+before it did not, so it is ignored (`replay::a_row_layout_version_never_stands_alone`).
+Functions 137 and 211 do appear,
 but only in type `0x0055` records, which are ignored.
 
-DOM functions used are 4 (drop), 11 (truncate), 12 (not logged initially) and 101 (create). **Observed:** `ALTER TABLE ... ACTIVATE NOT LOGGED INITIALLY` writes DOM 12 for
+DOM functions used are 4 (drop), 11 (truncate), 12 (not logged initially) and 101 (create).
+**Observed** on Db2 12.1.6: after `TRUNCATE TABLE ... IMMEDIATE` and `ROLLBACK` the table is empty. The log has
+the DOM 11, then the abort, and no compensation record for the truncate
+(`wal2json::a_truncate_outlives_the_rollback_of_its_transaction`). The `u32` at body offset 12 of a DOM 11 is when it
+was written, in seconds since 1970; `IMPORT ... REPLACE` and `LOAD ... REPLACE` write it too. `ACTIVATE NOT LOGGED
+INITIALLY WITH EMPTY TABLE` writes no DOM 11. **Observed:** `ALTER TABLE ... ACTIVATE NOT LOGGED INITIALLY` writes DOM 12 for
 the table, with the table at body offset 6 like the other DOM records, and then nothing for
 the rows changed in that transaction. 167 and 168 are implemented from the documentation only: no workload tried
 so far made Db2 12.1 write them.
@@ -174,7 +185,9 @@ compression needs nothing from the catalog
   rows (format 0). The `REORG` it needs writes DOM 35.
 - A table dropped and created again gets the **same table ID** as the old one, and so does
   each table created after it. DOM 4 and DOM 101 mark the table altered
-  (`replay::a_recreated_table_reuses_the_table_id_and_both_ddl_records_mark_it_altered`).
+  (`replay::a_recreated_table_reuses_the_table_id_and_both_ddl_records_mark_it_altered`). That is
+  Db2 12.1.6. In the same workloads 11.5.9 gave each recreated table a new ID, so a reader that is
+  behind skips the old table's rows as a dropped table's, with a warning, instead of stopping.
 - `ATTACH PARTITION` keeps the attached table's ID for the new partition. Its transaction logs
   a 124, a 137 in a `0x0055` record, a 122 and an update of a bookkeeping row, against that ID;
   `SET INTEGRITY` logs a second 124 and bookkeeping update. `DETACH PARTITION` keeps the

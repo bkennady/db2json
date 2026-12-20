@@ -45,5 +45,9 @@ name = "cli"
 path = "../../tests/cli.rs"
 
 [[test]]
+name = "wal2json"
+path = "../../tests/wal2json.rs"
+
+[[test]]
 name = "history"
 path = "../../tests/history.rs"

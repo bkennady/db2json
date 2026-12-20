@@ -85,16 +85,22 @@ struct OpenTransaction {
     /// Size of `entries`.
     memory: usize,
     spill: Option<Spill>,
+    /// When it truncated a table, if it did.
+    truncated: Option<u32>,
 }
 
-/// A transaction that has committed, ready to decode.
+/// A transaction that has ended, ready to decode. It committed, or it rolled back
+/// and truncated a table, which a rollback does not undo.
 #[derive(Debug)]
 pub struct Transaction {
     pub stream: LogStream,
     pub tid: Tid,
+    /// Position of the record that ended it.
     pub commit_lri: Lri,
     /// Seconds since 1970-01-01 UTC.
     pub commit_time: u32,
+    /// Only the truncates count.
+    rolled_back: bool,
     entries: Vec<Entry>,
     spill: Option<Spill>,
 }
@@ -112,8 +118,8 @@ impl TxBuffer {
         }
     }
 
-    /// Feeds in one log record. Returns a transaction if the record commits one
-    /// that has changes.
+    /// Feeds in one log record. Returns a transaction if the record ends one that
+    /// has changes which last.
     pub fn apply(&mut self, record: LogRecord<'_>) -> anyhow::Result<Option<Transaction>> {
         let LogRecord {
             lri,
@@ -129,6 +135,7 @@ impl TxBuffer {
                     tid,
                     commit_lri: lri,
                     commit_time: time,
+                    rolled_back: false,
                     entries: tx.entries,
                     spill: tx.spill,
                 }));
@@ -136,6 +143,17 @@ impl TxBuffer {
             Body::Abort => {
                 if let Some(tx) = self.open.remove(&key) {
                     tracing::debug!(%stream, %tid, first = %tx.first_lri, "rolled back");
+                    // `TRUNCATE ... IMMEDIATE` stands whatever becomes of its
+                    // transaction, so receivers must hear of it.
+                    return Ok(tx.truncated.map(|time| Transaction {
+                        stream,
+                        tid,
+                        commit_lri: lri,
+                        commit_time: time,
+                        rolled_back: true,
+                        entries: tx.entries,
+                        spill: tx.spill,
+                    }));
                 }
             }
             Body::Rows { table, changes } => {
@@ -155,14 +173,19 @@ impl TxBuffer {
                     self.undo(key, table, undo, lri)?;
                 }
             }
-            Body::Truncate(table) => self.push(
-                key,
-                Entry {
-                    lri,
-                    table,
-                    op: Op::Truncate,
-                },
-            )?,
+            Body::Truncate { table, time } => {
+                self.push(
+                    key,
+                    Entry {
+                        lri,
+                        table,
+                        op: Op::Truncate,
+                    },
+                )?;
+                if let Some(tx) = self.open.get_mut(&key) {
+                    tx.truncated = Some(time);
+                }
+            }
             Body::TableAltered(table, _) => {
                 self.push(
                     key,
@@ -197,6 +220,7 @@ impl TxBuffer {
             entries: Vec::new(),
             memory: 0,
             spill: None,
+            truncated: None,
         });
         tx.memory += entry.size();
         tx.entries.push(entry);
@@ -285,10 +309,14 @@ impl Transaction {
                 .into_entries()
                 .map(|entry| entry.context("reading the spill file"))
         });
+        let rolled_back = self.rolled_back;
         spilled
             .into_iter()
             .flatten()
             .chain(self.entries.into_iter().map(Ok))
+            .filter(move |entry| {
+                !rolled_back || entry.as_ref().map_or(true, |e| e.op == Op::Truncate)
+            })
     }
 }
 
@@ -591,6 +619,40 @@ mod tests {
             .map(|op| op.unwrap().op)
             .collect();
         assert_eq!(ops, [Op::Gap(GapKind::NotLogged)]);
+    }
+
+    fn truncate(tid: u8, lsn: u64) -> Vec<u8> {
+        let body = [4, 11, 2, 0, 4, 0, 2, 0, 4, 0, 0, 0, 9, 0, 0, 0];
+        record(0x4E, tid, lsn, &body)
+    }
+
+    #[test]
+    fn only_the_truncates_of_a_rolled_back_transaction_last() {
+        // Once in memory, and once with everything written to disk as it arrives.
+        for threshold in [1 << 20, 0] {
+            let mut buffer = TxBuffer::new(SpillConfig {
+                threshold,
+                ..SpillConfig::default()
+            });
+            let out = run(
+                &mut buffer,
+                &[
+                    truncate(1, 10),
+                    insert(1, 11, 1, 100),
+                    insert(1, 12, 2, 200),
+                    undo_insert(1, 13, 2),
+                    record(0x41, 1, 14, &[]),
+                    insert(1, 15, 1, 300),
+                    record(0x41, 1, 16, &[]),
+                ],
+            );
+            let [tx] = <[_; 1]>::try_from(out).unwrap();
+            assert_eq!(tx.commit_lri, Lri::new(1, 14));
+            assert_eq!(tx.commit_time, 9);
+            let ops: Vec<_> = tx.into_ops().map(|op| op.unwrap().op).collect();
+            assert_eq!(ops, [Op::Truncate], "threshold {threshold}");
+            assert_eq!(buffer.oldest_open(), None);
+        }
     }
 
     #[test]

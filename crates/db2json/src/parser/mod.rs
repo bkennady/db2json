@@ -131,7 +131,13 @@ pub enum Body<'a> {
         /// In the order the changes must be undone.
         undone: Vec<Undo>,
     },
-    Truncate(TableId),
+    /// The table was emptied. Db2 does not undo this if the transaction rolls back.
+    Truncate {
+        table: TableId,
+        /// When, in seconds since 1970-01-01 UTC. An abort record has no time of
+        /// its own to give a truncate that outlives its transaction.
+        time: u32,
+    },
     /// The table's definition may have changed.
     TableAltered(TableId, Alteration),
     /// Changes to this table were, or will be, made without logging them.
@@ -333,7 +339,10 @@ fn parse_normal(body: &[u8], lri: Lri) -> Result<Body<'_>, ParseError> {
             let table = table_id(body, 6)?;
             let is_table_data = cursor::u8(body, 10)? == 0;
             Ok(match function {
-                11 if is_table_data => Body::Truncate(table),
+                11 if is_table_data => Body::Truncate {
+                    table,
+                    time: cursor::u32(body, 12)?,
+                },
                 12 => Body::Gap {
                     table,
                     kind: GapKind::NotLogged,
@@ -420,6 +429,9 @@ fn parse_dms(function: u8, body: &[u8], lri: Lri) -> Result<Body<'_>, ParseError
                 Body::Ignored
             })
         }
+        // A new version number for the row layout. It ends an `ALTER` whose own
+        // record, 113 or 169, has already said what changed.
+        171 => Ok(Body::Ignored),
         _ => Ok(unknown_dms(function, table, lri)),
     }
 }
@@ -824,13 +836,13 @@ mod tests {
 
     #[test]
     fn an_unknown_dms_function_is_a_gap_in_its_table() {
-        // 137 (partition state), 171 (row version) and 211 (out-of-row data) are
-        // documented by IBM but never captured; 200 is not documented at all.
+        // 137 (partition state) and 211 (out-of-row data) are documented by IBM but
+        // never captured in a normal record; 200 is not documented at all.
         let unknown = Body::Gap {
             table: TABLE,
             kind: GapKind::UnknownRecord,
         };
-        for function in [137, 171, 211, 200] {
+        for function in [137, 211, 200] {
             let buf = record(0x4E, 1, 10, &dms(function, 1, &[0; 8]));
             let body = records(&buf).next().unwrap().unwrap().body;
             assert_eq!(body, unknown, "normal {function}");

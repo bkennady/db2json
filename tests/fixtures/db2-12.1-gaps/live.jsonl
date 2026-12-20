@@ -1,0 +1,6 @@
+[1, 0, "DB2INST1.G_NLI", "INSERT", null, {"ID": 1}, []]
+[2, 0, "DB2INST1.G_NLI", "INSERT", null, {"ID": 3}, []]
+[3, 0, "DB2INST1.G_LOAD", "INSERT", null, {"ID": 1}, []]
+[4, 0, "DB2INST1.G_LOAD", "INSERT", null, {"ID": 3}, []]
+[5, 0, "DB2INST1.G_OTHER", "INSERT", null, {"ID": 1}, []]
+[6, 0, "DB2INST1.G_NEW", "INSERT", null, {"ID": 2}, []]
